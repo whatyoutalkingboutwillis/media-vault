@@ -1,0 +1,202 @@
+# Media Vault
+
+A local YouTube (and 1800+ other sites) **video + audio downloader with a GUI**, built on
+yt-dlp's Python API. Queue-based, crash-safe, and deliberately dressed for a hostile network.
+
+**v1.1** · FastAPI + vanilla JS · SQLite (WAL) · 74 offline tests
+
+![Queue](docs/shot-queue.png)
+
+## Run it
+
+```bash
+./run.sh                  # first run creates .venv, installs the engine, opens the GUI
+./run.sh --check          # doctor: engine, ffmpeg, JS runtime, deps, data dir, free space
+```
+
+The launcher is self-healing: if the virtualenv lost a dependency (or was never created),
+it repairs it before starting instead of failing mid-download. Launching it while the app is
+already running just opens the existing instance.
+
+Or from the desktop menu: **Media Vault** (installed to `~/.local/share/applications`).
+
+Other entry points:
+
+```bash
+./run.sh --version                      # app + engine + ffmpeg versions
+./.venv/bin/python -m app.cli download URL --audio      # foreground, no GUI
+./.venv/bin/python -m app.cli add URL                   # queue for the GUI runner
+./.venv/bin/python -m app.cli list
+./.venv/bin/python -m app.cli logs 12
+./.venv/bin/python -m app.cli engine --check | --update
+./.venv/bin/python -m app.cli serve --host 0.0.0.0      # phone access on your LAN (opt-in)
+```
+
+The server binds **127.0.0.1** by default, so nothing is exposed to the network unless you ask.
+
+## What it does
+
+- **Video**: best-preference streams merged into `mp4`, falling back to `mkv` when the codecs
+  can't live in mp4 (av1/vp9 + opus). **No re-encode** — merge/remux only.
+- **Audio**: `mp3` (or m4a/opus/wav), extracted with ffmpeg, cover art + tags embedded.
+- **Queue**: SQLite (WAL) before a single byte is downloaded; survives crashes and restarts.
+- **Library**: every finished file is recorded (`video_id:kind`) with size, format, thumb, path.
+- **Inspect**: metadata + available heights for a URL without downloading it.
+- **Playlists/channels**: expanded into one job per entry, hard-capped by *Max entries per playlist*.
+- **Subscriptions**: a channel/playlist as a *source* with filters, a schedule and its own archive.
+- **Library search**, play/reveal buttons, per-job logs.
+- **Bulk queue actions**: retry everything that failed, clear everything finished.
+- **Per-job verbose log** toggle (off by default) for when the engine misbehaves.
+- **Optional desktop notifications** when a download finishes or needs attention.
+- **Crash recovery**: jobs owned by a dead process are requeued on startup, not left "running".
+
+## Security model (read this before exposing the port)
+
+The server binds **127.0.0.1** by default. If you deliberately bind it wider
+(`--host 0.0.0.0`), Media Vault:
+
+- **requires a token**, auto-generated once and stored `0600` in the data dir, printed in the
+  launch URL (`?token=…`); the browser keeps it as an HttpOnly, SameSite=Strict cookie.
+  API clients can send `Authorization: Bearer <token>`.
+- **validates the Host header** — only `localhost`, IP literals, or the host you bound to.
+  That blocks DNS-rebinding attacks from a malicious page.
+- sends a strict **Content-Security-Policy** (no inline script, no framing, no MIME sniffing),
+  `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`.
+- caps request bodies at 1 MB and refuses per-job download folders outside your home directory.
+
+`--no-auth` exists to disable the token; it is not recommended on anything but loopback.
+There is no user account system and no TLS — if you need those, put it behind a reverse proxy.
+
+### Use it from your phone (LAN access, opt-in)
+
+```bash
+./run.sh --host 0.0.0.0          # token is generated on first run and reused
+./run.sh --host 0.0.0.0 --token my-own-token   # or choose your own
+```
+
+The launcher prints the URL with the token. **Diagnostics → Remote access** lists every LAN
+address with a copy button — open it once on the phone and the HttpOnly cookie keeps you signed
+in. Only enable this on a network you trust: the token is the only thing between a device on
+your Wi-Fi and your library.
+
+## Subscriptions (auto-download new uploads)
+
+A subscription is `(source URL, filters, format prefs, interval, archive)` — not a cron line with
+options baked in.
+
+```bash
+./.venv/bin/python -m app.cli subs add "https://www.youtube.com/@channel/videos" \
+    --name "Channel" --every 360 --max-new 5 --max-duration 3600
+./.venv/bin/python -m app.cli subs list
+./.venv/bin/python -m app.cli subs run 1 --wait      # run one now
+./.venv/bin/python -m app.cli subs run-due --wait    # what the timer runs
+./.venv/bin/python -m app.cli subs timer install --every 30
+./.venv/bin/python -m app.cli subs timer status
+./.venv/bin/python -m app.cli subs timer uninstall
+```
+
+Or do all of it from the **Subscriptions** tab in the GUI.
+
+How "new" is decided — this is the part that matters:
+
+- The source is scanned flat (cheap, one request), newest first, up to *scan limit* entries.
+- The app walks down that feed and stops at the **first item it already knows** — archived,
+  in the library, or already a job. That gives true "new uploads" semantics. Skipping past known
+  items instead would quietly pull the whole back catalogue one run at a time.
+- Items that fail a filter (too long, live) are stepped over without ending the run.
+- Only *Max new per run* items are ever enqueued, so the first run on a big channel is bounded.
+- Per-subscription `download_archive` file (`~/.local/share/youtube-downloader/archives/sub-N.archive`)
+  is written by yt-dlp on success — re-runs are cheap and idempotent even across crashes.
+- Failed items stay "known" so a broken video doesn't get re-enqueued every 30 minutes; use the
+  queue's Retry button for those.
+- Runs while the GUI is open (a scheduler thread honours each interval). The **systemd user timer**
+  covers the rest — it calls the same headless entry point (`python -m app.subscriptions run-due`),
+  so it works with the app closed and survives reboots (`Persistent=true`).
+- Two runners can't double-run a subscription: it's claimed atomically in SQLite.
+
+## Not getting blocked — what's actually in the box
+
+No downloader can promise immunity; YouTube changes its defences constantly. What this app does
+is layer the defences that work and *fail in a defined way* when one doesn't:
+
+| Layer | What it does | Verified here |
+|---|---|---|
+| **Current engine** | 2026.10.26 in its own venv, one-click update; the #1 cause of breakage | ✅ was 4 months stale on this box |
+| **JS runtime** | `node` solves YouTube's signature / PO-token challenges | ✅ 61 formats vs 53 without it |
+| **Client ladder** | `default → web_embedded → mweb → android_vr`, each rung retried on a bot wall/403 | ✅ all four verified working from this IP |
+| **TLS impersonation** | `curl_cffi` browser fingerprints as the last rung (works, but ~40 s slower — so not the default) | ✅ 18 targets available |
+| **Cookies** | browser profile or exported `cookies.txt` for age-gated / bot-walled videos | configured in Settings, never logged |
+| **Backoff** | 429/403/network → exponential backoff + jitter, capped, max attempts | ✅ |
+| **Politeness** | 2 parallel jobs, 2 fragments, optional rate limit + inter-request sleep | ✅ defaults, all tunable |
+
+Failure taxonomy (all of it maps to a defined behaviour, not a traceback):
+
+| failure | class | behaviour |
+|---|---|---|
+| "confirm you're not a bot", sign-in, age gate | `auth` | park as `needs_auth`, tell you to refresh cookies |
+| HTTP 403 on a media URL | `forbidden` | retry on the next client rung |
+| 429 / throttling | `rate_limited` | back off with jitter |
+| geo-block | `geo` | fatal, surfaced clearly, no retry loop |
+| removed/private/deleted | `unavailable` | fail after one attempt |
+| extractor broke | `engine` | retry once, then tell you to update the engine |
+| disk full / permission | `environment` | stop, loud error |
+
+If a video is geo-blocked, age-gated behind payment, or DRM-protected, the app stops and tells
+you — it does not try to defeat those. Cookies are for **your own** signed-in session.
+
+## How it's built
+
+```
+app/
+  engine.py    yt-dlp API wrapper: option building, client ladder, cancel, output resolution
+  worker.py    supervisor thread + job threads, retry/backoff, crash recovery, status transitions
+  subscriptions.py  sources + filters + schedule + per-source archive + systemd timer
+  security.py  Host allowlist, token auth, CSP headers
+  classify.py  failure taxonomy (message → class → behaviour)
+  db.py        SQLite WAL: jobs, items, events, settings, subscriptions + migrations
+  server.py    FastAPI JSON API + static GUI
+  cli.py       scriptable interface (download, add, list, logs, subs, install-desktop)
+  web/         the GUI (vanilla JS, no build step)
+tests/         74 offline tests, yt-dlp boundary mocked
+```
+
+- **Persist before running**: a job row exists with `status=queued` before a worker sees it.
+- **`finished` ≠ done**: a progress hook reporting finished only means the stream ended. Jobs
+  move `running → processing → done` and are only `done` after postprocessors finish and the
+  final path resolves on disk.
+- **Nothing parses stdout**: everything is `YoutubeDL(...).extract_info()`, progress hooks and
+  postprocessor hooks.
+
+## Tests
+
+```bash
+./.venv/bin/python -m unittest discover -s tests -v     # 74 tests, no network
+```
+
+Unit tests never touch the network — the yt-dlp boundary is mocked (including the playlist cap,
+the library-key migration, orphan recovery, input validation and the security helpers).
+
+## Before you publish it
+
+- [ ] **Pick a licence** — `pyproject.toml` currently says `Proprietary`; MIT/Apache-2.0 fit this
+      kind of tool, but it is your call. Add a `LICENSE` file.
+- [ ] `git init` + first commit (this checkout is not a repo yet), then push wherever you like.
+- [ ] Re-read this README's *Security model* and decide whether LAN access is in scope.
+- [ ] Sign your name to support expectations: cookie/bot-wall reports are the bulk of them.
+- [ ] `pipx install .` works (console script `media-vault`) — test that flow on a clean machine.
+
+## Where things live
+
+| | |
+|---|---|
+| Downloads | `~/Videos/YouTube/<channel>/<title> [videoid].<ext>` (configurable) |
+| Database | `~/.local/share/youtube-downloader/app.db` (WAL) |
+| Engine | `/home/hakr/youtube-downloader/.venv` (yt-dlp 2026.10.26 + curl-cffi) |
+| Cookies | wherever you exported them — the app only reads the path you give it |
+
+## Scope
+
+For personal archival, offline viewing, and content you have the right to download — your own
+uploads, Creative Commons/open-licence material, or anything you're licensed to keep. Respect
+each site's terms of service and your local copyright law. No DRM circumvention, no paywall
+bypass, no bulk-redistribution tooling. Cookies are live credentials: never commit them.

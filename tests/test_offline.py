@@ -1,0 +1,777 @@
+"""Offline tests — the yt-dlp/network boundary is never touched here.
+
+Run:  ./.venv/bin/python -m unittest discover -s tests -v
+"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+
+_TMP = tempfile.mkdtemp(prefix="mvault-test-")
+os.environ["MEDIA_VAULT_DB"] = os.path.join(_TMP, "test.db")
+os.environ["MEDIA_VAULT_DATA"] = _TMP  # archives must be isolated too, not the real ~/.local/share
+
+from app import classify, db, engine  # noqa: E402
+from app.worker import _backoff  # noqa: E402
+
+
+class ClassifyTests(unittest.TestCase):
+    def test_bot_wall_is_auth_and_not_retried_forever(self):
+        cls = classify.classify(
+            "ERROR: [youtube] abc: Sign in to confirm you're not a bot. Use --cookies"
+        )
+        self.assertEqual(cls.error_class, "auth")
+        self.assertFalse(cls.retryable)
+
+    def test_429_is_rate_limited_and_retryable(self):
+        cls = classify.classify("HTTP Error 429: Too Many Requests")
+        self.assertEqual(cls.error_class, "rate_limited")
+        self.assertTrue(cls.retryable)
+
+    def test_403_advances_client(self):
+        cls = classify.classify("HTTP Error 403: Forbidden")
+        self.assertEqual(cls.error_class, "forbidden")
+        self.assertTrue(cls.advance_client)
+
+    def test_geo_is_fatal(self):
+        cls = classify.classify("This video is not available in your country")
+        self.assertEqual(cls.error_class, "geo")
+        self.assertFalse(cls.retryable)
+
+    def test_disk_full_is_environment(self):
+        cls = classify.classify("OSError: [Errno 28] No space left on device")
+        self.assertEqual(cls.error_class, "environment")
+        self.assertFalse(cls.retryable)
+
+    def test_extractor_breakage_points_at_engine(self):
+        cls = classify.classify("Unable to extract player response")
+        self.assertEqual(cls.error_class, "engine")
+        self.assertTrue(cls.retryable)
+
+    def test_expired_cookies_have_their_own_class(self):
+        cls = classify.classify("ERROR: cookies are no longer valid")
+        self.assertEqual(cls.error_class, "cookies")
+
+    def test_cancel_is_not_retryable(self):
+        cls = classify.classify("cancelled by user")
+        self.assertEqual(cls.error_class, "cancelled")
+        self.assertFalse(cls.retryable)
+
+
+class FormatTests(unittest.TestCase):
+    def test_video_format_has_combined_fallback(self):
+        selector = engine.format_selector("video", "1080")
+        self.assertIn("height<=1080", selector)
+        self.assertIn("/b", selector)  # muxed fallback for videos without streams
+
+    def test_audio_format(self):
+        self.assertEqual(engine.format_selector("audio", "1080"), "bestaudio/best")
+
+    def test_best_quality(self):
+        self.assertEqual(engine.format_selector("video", "best"), "bv*+ba/b")
+
+
+class RatelimitTests(unittest.TestCase):
+    def test_units(self):
+        self.assertEqual(engine.parse_ratelimit("5M"), 5 * 1024**2)
+        self.assertEqual(engine.parse_ratelimit("800K"), 800 * 1024)
+        self.assertEqual(engine.parse_ratelimit("1G"), 1024**3)
+        self.assertIsNone(engine.parse_ratelimit(""))
+        self.assertIsNone(engine.parse_ratelimit("0"))
+        self.assertIsNone(engine.parse_ratelimit("nonsense"))
+
+
+class LadderTests(unittest.TestCase):
+    def test_ladder_order_and_fallback(self):
+        rungs = engine.client_ladder(
+            {"client_ladder": "default,web_embedded,mweb", "impersonate_fallback": True}
+        )
+        clients = [r["client"] for r in rungs]
+        self.assertEqual(clients[:3], ["default", "web_embedded", "mweb"])
+        self.assertEqual(rungs[-1]["impersonate"], "chrome")
+
+    def test_explicit_impersonation_applies_to_all_rungs_and_is_not_duplicated(self):
+        rungs = engine.client_ladder(
+            {"client_ladder": "default,tv", "impersonate": "chrome", "impersonate_fallback": True}
+        )
+        self.assertTrue(all(r["impersonate"] == "chrome" for r in rungs))
+        self.assertEqual(len(rungs), 2)
+
+    def test_no_duplicate_rungs(self):
+        rungs = engine.client_ladder({"client_ladder": "default,default,default"})
+        self.assertEqual(len({(r["client"], r["impersonate"]) for r in rungs}), len(rungs))
+
+
+class OptionTests(unittest.TestCase):
+    def setUp(self):
+        db.init_db()
+        self.settings = dict(db.DEFAULTS)
+        self.settings["download_dir"] = os.path.join(_TMP, "media")
+        self.settings["js_runtime"] = "auto"
+
+    def test_video_opts_never_reencode(self):
+        opts = engine.build_opts(kind="video", quality="1080", settings=self.settings)
+        keys = [pp["key"] for pp in opts["postprocessors"]]
+        self.assertNotIn("FFmpegVideoConvertor", keys)
+        self.assertNotIn("FFmpegVideoRemuxer", keys)
+        self.assertEqual(opts["merge_output_format"], "mp4/mkv")
+        self.assertTrue(opts["noplaylist"])
+        self.assertEqual(opts["paths"]["home"], self.settings["download_dir"])
+
+    def test_audio_opts_extract_only(self):
+        opts = engine.build_opts(kind="audio", quality="1080", settings=self.settings)
+        keys = [pp["key"] for pp in opts["postprocessors"]]
+        self.assertIn("FFmpegExtractAudio", keys)
+        self.assertEqual(opts["postprocessors"][0]["preferredcodec"], "mp3")
+
+    def test_never_reencodes_video_even_with_metadata_embedding(self):
+        opts = engine.build_opts(kind="video", quality="720", settings=self.settings)
+        for pp in opts["postprocessors"]:
+            self.assertNotIn("VideoConvertor", pp["key"])
+
+    def test_client_ladder_rung_sets_extractor_arg(self):
+        opts = engine.build_opts(
+            kind="video", quality="1080", settings=self.settings, client="web_embedded"
+        )
+        self.assertEqual(opts["extractor_args"]["youtube"]["player_client"], ["web_embedded"])
+
+    def test_js_runtime_is_wired_when_available(self):
+        from app import js_runtime
+
+        opts = engine.build_opts(kind="video", quality="1080", settings=self.settings)
+        if js_runtime():
+            self.assertIn(js_runtime(), opts.get("js_runtimes", {}))
+
+    def test_js_runtime_off(self):
+        settings = dict(self.settings, js_runtime="off")
+        opts = engine.build_opts(kind="video", quality="1080", settings=settings)
+        self.assertNotIn("js_runtimes", opts)
+
+    def test_cookie_file_missing_is_ignored(self):
+        settings = dict(self.settings, cookie_mode="file", cookie_file="/nonexistent/cookies.txt")
+        opts = engine.build_opts(kind="video", quality="1080", settings=settings)
+        self.assertNotIn("cookiefile", opts)
+
+    def test_cookie_browser_tuple(self):
+        settings = dict(self.settings, cookie_mode="browser", cookie_browser="firefox")
+        opts = engine.build_opts(kind="video", quality="1080", settings=settings)
+        self.assertEqual(opts["cookiesfrombrowser"][0], "firefox")
+
+    def test_rate_limit_and_fragments(self):
+        settings = dict(self.settings, ratelimit="2M", fragments=8)
+        opts = engine.build_opts(kind="video", quality="1080", settings=settings)
+        self.assertEqual(opts["ratelimit"], 2 * 1024**2)
+        self.assertEqual(opts["concurrent_fragment_downloads"], 8)  # clamped to <= 8
+
+    def test_fragment_concurrency_is_clamped_low(self):
+        opts = engine.build_opts(
+            kind="video", quality="1080", settings=dict(self.settings, fragments=64)
+        )
+        self.assertLessEqual(opts["concurrent_fragment_downloads"], 8)
+
+
+class LoggerRedactionTests(unittest.TestCase):
+    def test_cookie_paths_are_redacted(self):
+        logger = engine.JobLogger(None)
+        logger.info("Extracting cookies from /home/hakr/secret/cookies.txt")
+        joined = " ".join(logger.lines)
+        self.assertNotIn("/home/hakr/secret", joined)
+        self.assertIn("redacted", joined.lower())
+
+
+class DbTests(unittest.TestCase):
+    def setUp(self):
+        db.init_db()
+
+    def test_job_lifecycle(self):
+        job_id = db.create_job(url="https://example.com/v", kind="video", quality="1080")
+        job = db.get_job(job_id)
+        self.assertEqual(job["status"], "queued")
+        db.update_job(job_id, status="running", progress=12.5)
+        self.assertEqual(db.get_job(job_id)["progress"], 12.5)
+        db.add_event(job_id, "info", "hello")
+        self.assertTrue(any("hello" in e["message"] for e in db.job_events(job_id)))
+
+    def test_queue_is_persisted_before_running(self):
+        job_id = db.create_job(url="https://example.com/persist", kind="audio", quality="best")
+        # simulate a crash: drop the module-level state, read straight from disk
+        db.connect().execute("PRAGMA wal_checkpoint(FULL)")
+        self.assertIsNotNone(db.get_job(job_id))
+
+    def test_items_and_stats(self):
+        db.add_item(
+            {
+                "video_id": "vid1",
+                "title": "T",
+                "uploader": "U",
+                "duration": 60,
+                "kind": "video",
+                "ext": "mp4",
+                "path": "/tmp/x.mp4",
+                "filesize": 1000,
+                "format_id": "137",
+                "thumbnail": None,
+                "meta": {"id": "vid1"},
+            }
+        )
+        self.assertTrue(any(i["video_id"] == "vid1" for i in db.list_items()))
+        self.assertGreaterEqual(db.stats()["library_count"], 1)
+
+    def test_settings_roundtrip_and_whitelist(self):
+        db.save_settings({"fragments": 3})
+        self.assertEqual(db.load_settings()["fragments"], 3)
+        db.save_settings({"unknown_key": True, "max_parallel_jobs": 1})
+        settings = db.load_settings()
+        self.assertNotIn("unknown_key", settings)
+        self.assertEqual(settings["max_parallel_jobs"], 1)
+
+
+class ResolveOutputTests(unittest.TestCase):
+    def test_resolves_existing_file_and_ignores_partials(self):
+        folder = tempfile.mkdtemp(dir=_TMP)
+        good = os.path.join(folder, "Video [abc123].mp4")
+        part = os.path.join(folder, "Video [abc123].mp4.part")
+        for path in (good, part):
+            open(path, "w").close()
+        info = {"id": "abc123", "requested_downloads": [{"filepath": part}]}
+        self.assertEqual(engine._resolve_output(info, folder), good)
+
+    def test_returns_none_when_nothing_exists(self):
+        folder = tempfile.mkdtemp(dir=_TMP)
+        self.assertIsNone(engine._resolve_output({"id": "zzz"}, folder))
+
+
+class BackoffTests(unittest.TestCase):
+    def test_backoff_grows_and_is_capped(self):
+        one = _backoff(1)
+        two = _backoff(2)
+        many = _backoff(12)
+        self.assertGreater(two, one * 1.5)
+        self.assertLessEqual(many, 900 * 1.2)
+        self.assertGreater(many, 100)
+
+
+class ServerContractTests(unittest.TestCase):
+    """Route table + URL validation without starting a server."""
+
+    def test_routes_exist(self):
+        from app.server import app
+
+        paths = {route.path for route in app.routes}
+        for expected in (
+            "/api/state",
+            "/api/jobs",
+            "/api/probe",
+            "/api/settings",
+            "/api/events",
+            "/api/engine/update",
+        ):
+            self.assertIn(expected, paths)
+
+    def test_url_validation_rejects_junk(self):
+        from fastapi import HTTPException
+
+        from app.server import _clean_urls
+
+        self.assertEqual(_clean_urls("https://youtu.be/abc"), ["https://youtu.be/abc"])
+        self.assertEqual(len(_clean_urls("https://a.test/x\nhttps://a.test/x")), 1)
+        with self.assertRaises(HTTPException):
+            _clean_urls("javascript:alert(1)")
+        with self.assertRaises(HTTPException):
+            _clean_urls("   ")
+
+
+class PlaylistCapTests(unittest.TestCase):
+    def test_expansion_respects_limit(self):
+        from unittest.mock import patch
+
+        fake = {
+            "_type": "playlist",
+            "title": "Channel",
+            "entries": [
+                {"id": f"vid{i}", "title": f"Video {i}", "url": f"https://y.test/{i}"}
+                for i in range(10)
+            ],
+        }
+        settings = dict(db.DEFAULTS, playlist_limit=3)
+
+        class FakeYDL:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def extract_info(self, url, download=False):
+                return fake
+
+        with patch("yt_dlp.YoutubeDL", FakeYDL):
+            entries = engine.expand_playlist("https://y.test/channel", settings)
+        self.assertEqual(len(entries), 3)
+        self.assertEqual([e["playlist_index"] for e in entries], [1, 2, 3])
+
+
+class ItemKeyTests(unittest.TestCase):
+    def test_audio_and_video_of_same_video_are_separate_items(self):
+        db.init_db()
+        db.delete_item("dupvid:video")
+        db.delete_item("dupvid:audio")
+        base = {"video_id": "dupvid", "title": "T", "uploader": "U", "duration": 10,
+                "format_id": "137", "thumbnail": None, "meta": {}}
+        db.add_item({**base, "kind": "video", "ext": "mkv", "path": "/tmp/a.mkv", "filesize": 100})
+        db.add_item({**base, "kind": "audio", "ext": "mp3", "path": "/tmp/a.mp3", "filesize": 50})
+        keys = {i["item_key"] for i in db.list_items() if i["video_id"] == "dupvid"}
+        self.assertEqual(keys, {"dupvid:video", "dupvid:audio"})
+
+    def test_migration_rebuilds_old_items_table(self):
+        import sqlite3
+
+        old_path = os.path.join(_TMP, "legacy.db")
+        conn = sqlite3.connect(old_path)
+        conn.executescript(
+            """
+            CREATE TABLE items (
+                video_id TEXT PRIMARY KEY, title TEXT, uploader TEXT, duration REAL,
+                kind TEXT, ext TEXT, path TEXT, filesize INTEGER, format_id TEXT,
+                added_at REAL NOT NULL, meta_json TEXT);
+            INSERT INTO items VALUES ('legacy1','Old','U',5,'audio','mp3','/tmp/o.mp3',9,'140',1.0,'{}');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+        original_path, original_conn = db.DB_PATH, getattr(db._local, "conn", None)
+        db._local.conn = None
+        db.DB_PATH = type(db.DB_PATH)(old_path)
+        try:
+            db.init_db()
+            items = db.list_items()
+            keys = [i["item_key"] for i in items]
+            self.assertIn("legacy1:audio", keys)
+            self.assertEqual(db.get_item("legacy1:audio")["title"], "Old")
+        finally:
+            if getattr(db._local, "conn", None):
+                db._local.conn.close()
+            db._local.conn = original_conn
+            db.DB_PATH = original_path
+
+
+class SubscriptionTests(unittest.TestCase):
+    def setUp(self):
+        db.init_db()
+        self.subs = __import__("app.subscriptions", fromlist=["x"])
+        conn = db.connect()
+        with conn:
+            conn.execute("DELETE FROM subscriptions")
+        self._cleanup = []
+
+    def tearDown(self):
+        conn = db.connect()
+        for sub_id in self._cleanup:
+            with conn:
+                conn.execute("DELETE FROM jobs WHERE subscription_id=?", (sub_id,))
+        with conn:
+            conn.execute("DELETE FROM subscriptions")
+
+    def _sub(self, **kwargs):
+        params = dict(url="https://y.test/channel", name="Test", max_new=2, interval_minutes=60)
+        params.update(kwargs)
+        sub_id = self.subs.create_sub(**params)
+        self._cleanup.append(sub_id)
+        return self.subs.get_sub(sub_id)
+
+    def test_archive_parsing(self):
+        path = os.path.join(_TMP, "test.archive")
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("youtube abc123\nyoutube def456\nyoutube:tab ghi789\n")
+        self.assertEqual(self.subs.read_archive(path), {"abc123", "def456", "ghi789"})
+        self.assertEqual(self.subs.read_archive("/nonexistent"), set())
+
+    def test_filters_respect_duration_and_live(self):
+        sub = self._sub(max_duration=600)
+        self.assertTrue(self.subs.passes_filters({"duration": 300}, sub))
+        self.assertFalse(self.subs.passes_filters({"duration": 700}, sub))
+        self.assertFalse(self.subs.passes_filters({"duration": 300, "is_live": True}, sub))
+        self.assertTrue(self.subs.passes_filters({"duration": None}, sub))
+
+    def test_select_new_skips_archive_library_and_active(self):
+        sub = self._sub(max_new=10)
+        entries = [
+            {"video_id": "a", "url": "https://y.test/a"},
+            {"video_id": "b", "url": "https://y.test/b"},
+            {"video_id": "c", "url": "https://y.test/c"},
+            {"video_id": "d", "url": "https://y.test/d"},
+        ]
+        picked = self.subs.select_new(
+            entries,
+            archived={"a"},
+            library_ids={"b"},
+            known_urls={"https://y.test/c"},
+            sub=sub,
+        )
+        # 'a' is archived → boundary; nothing below it counts as new
+        self.assertEqual(picked, [])
+        picked = self.subs.select_new(
+            entries,
+            archived=set(),
+            library_ids=set(),
+            known_urls={"https://y.test/c"},
+            sub=sub,
+        )
+        self.assertEqual([e["video_id"] for e in picked], ["a", "b"])
+
+    def test_select_new_ignores_filtered_items_without_stopping(self):
+        sub = self._sub(max_new=10, max_duration=600)
+        entries = [
+            {"video_id": "long", "url": "https://y.test/long", "duration": 9000},
+            {"video_id": "short", "url": "https://y.test/short", "duration": 120},
+        ]
+        picked = self.subs.select_new(
+            entries, archived=set(), library_ids=set(), known_urls=set(), sub=sub
+        )
+        self.assertEqual([e["video_id"] for e in picked], ["short"])
+
+    def test_select_new_respects_max_new(self):
+        sub = self._sub(max_new=2)
+        entries = [{"video_id": str(i), "url": f"https://y.test/{i}"} for i in range(6)]
+        picked = self.subs.select_new(
+            entries, archived=set(), library_ids=set(), known_urls=set(), sub=sub
+        )
+        self.assertEqual(len(picked), 2)
+
+    def test_create_sets_archive_and_schedule(self):
+        sub = self._sub(interval_minutes=90)
+        self.assertTrue(sub["archive_path"].endswith(f"sub-{sub['id']}.archive"))
+        self.assertGreater(sub["next_run_at"], sub["created_at"] + 80 * 60)
+
+    def test_claim_only_when_due_and_atomically(self):
+        sub = self._sub(interval_minutes=60)
+        self.assertIsNone(self.subs.claim(sub["id"]), "should not be due yet")
+        claimed = self.subs.claim(sub["id"], force=True)
+        self.assertIsNotNone(claimed)
+        # a second runner must not get it again
+        self.assertIsNone(self.subs.claim(sub["id"], force=False))
+
+    def test_paused_subscription_is_not_due(self):
+        sub = self._sub(interval_minutes=5)
+        self.subs.update_sub(sub["id"], enabled=False)
+        conn = db.connect()
+        with conn:
+            conn.execute("UPDATE subscriptions SET next_run_at=0 WHERE id=?", (sub["id"],))
+        self.assertNotIn(sub["id"], self.subs.due_ids())
+
+    def test_new_upload_at_top_is_picked_and_old_ones_are_not(self):
+        sub = self._sub(max_new=5)
+        entries = [
+            {"video_id": "fresh", "url": "https://y.test/fresh"},
+            {"video_id": "old", "url": "https://y.test/old"},
+            {"video_id": "older", "url": "https://y.test/older"},
+        ]
+        picked = self.subs.select_new(
+            entries, archived={"old"}, library_ids=set(), known_urls=set(), sub=sub
+        )
+        self.assertEqual([e["video_id"] for e in picked], ["fresh"])
+
+    def test_run_creates_jobs_once_then_goes_idle(self):
+        from unittest.mock import patch
+
+        sub = self._sub(max_new=2, interval_minutes=60)
+        entries = [
+            {"video_id": f"v{i}", "url": f"https://y.test/{i}", "duration": 100, "playlist_index": i + 1}
+            for i in range(4)
+        ]
+        with patch.object(self.subs.engine, "expand_playlist", return_value=entries):
+            first = self.subs.run_subscription(sub, db.load_settings())
+            self.assertEqual(first["created"], 2)
+
+            # second run: the two jobs are still queued, so nothing new
+            second = self.subs.run_subscription(self.subs.get_sub(sub["id"]), db.load_settings())
+            self.assertEqual(second["created"], 0)
+
+            # pretend the downloads finished and yt-dlp wrote its archive; still nothing new
+            for job_id in first["job_ids"]:
+                db.update_job(job_id, status="done")
+            path = self.subs.get_sub(sub["id"])["archive_path"]
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("youtube v0\nyoutube v1\n")
+            third = self.subs.run_subscription(self.subs.get_sub(sub["id"]), db.load_settings())
+            self.assertEqual(third["created"], 0)
+
+    def test_run_records_expansion_failure(self):
+        from unittest.mock import patch
+
+        sub = self._sub()
+        with patch.object(self.subs.engine, "expand_playlist", side_effect=Exception("Sign in to confirm you're not a bot")):
+            result = self.subs.run_subscription(sub, db.load_settings())
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error_class"], "auth")
+        stored = self.subs.get_sub(sub["id"])
+        self.assertEqual(stored["last_status"], "error")
+        self.assertIn("auth", stored["last_message"])
+
+    def test_delete_removes_subscription_and_archive(self):
+        sub = self._sub()
+        path = sub["archive_path"]
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("youtube x\n")
+        self.assertTrue(self.subs.delete_sub(sub["id"]))
+        self.assertFalse(os.path.exists(path))
+        self.assertIsNone(self.subs.get_sub(sub["id"]))
+
+    def test_update_validates_kind_and_interval(self):
+        sub = self._sub()
+        updated = self.subs.update_sub(sub["id"], interval_minutes=1, name="Renamed")
+        self.assertEqual(updated["interval_minutes"], 5)  # clamped, no hammering
+        self.assertEqual(updated["name"], "Renamed")
+
+
+class SecurityTests(unittest.TestCase):
+    def setUp(self):
+        from app import security
+
+        self.security = security
+        security.CFG.host = "127.0.0.1"
+        security.CFG.token = None
+        security.CFG.enabled = True
+
+    def test_host_allowlist_blocks_rebinding(self):
+        allowed = ["localhost:8765", "127.0.0.1:8765", "[::1]:8765", "192.168.1.5:8765",
+                   "0.0.0.0:8765"]
+        for host in allowed:
+            self.assertTrue(self.security.host_allowed(host), host)
+        blocked = ["attacker.example", "attacker.example:8765", "evil.localhost.evil.com", ""]
+        for host in blocked:
+            self.assertFalse(self.security.host_allowed(host), host)
+
+    def test_bind_hostname_is_allowed(self):
+        self.security.CFG.host = "mybox.lan"
+        self.assertTrue(self.security.host_allowed("mybox.lan:8765"))
+        self.assertFalse(self.security.host_allowed("other.lan:8765"))
+
+    def test_loopback_bind_disables_token(self):
+        token = self.security.configure("127.0.0.1")
+        self.assertIsNone(token)
+        self.assertFalse(self.security.CFG.enabled)
+
+    def test_non_loopback_requires_and_persists_token(self):
+        token = self.security.configure("0.0.0.0")
+        self.assertTrue(token)
+        self.assertTrue(self.security.CFG.enabled)
+        again = self.security.configure("0.0.0.0")
+        self.assertEqual(token, again, "token must survive a restart")
+        self.assertEqual(oct(self.security.token_file().stat().st_mode & 0o777), "0o600")
+
+    def test_token_accepts_header_query_and_cookie(self):
+        token = self.security.configure("0.0.0.0")
+
+        class Req:
+            def __init__(self, headers=None, query=None, cookies=None):
+                self.headers = headers or {}
+                self.query_params = query or {}
+                self.cookies = cookies or {}
+
+        self.assertFalse(self.security.token_ok(Req()))
+        self.assertTrue(self.security.token_ok(Req(headers={"authorization": f"Bearer {token}"})))
+        self.assertTrue(self.security.token_ok(Req(headers={"x-auth-token": token})))
+        self.assertTrue(self.security.token_ok(Req(query={"token": token})))
+        self.assertTrue(self.security.token_ok(Req(cookies={self.security.COOKIE_NAME: token})))
+        self.assertFalse(self.security.token_ok(Req(query={"token": "nope"})))
+
+    def test_security_headers_are_strict(self):
+        headers = self.security.security_headers()
+        csp = headers["Content-Security-Policy"]
+        self.assertIn("script-src 'self'", csp)
+        self.assertNotIn("unsafe-eval", csp)
+        self.assertIn("frame-ancestors 'none'", csp)
+        self.assertEqual(headers["X-Frame-Options"], "DENY")
+
+    def test_lan_ip_filter_excludes_unreachable_addresses(self):
+        self.assertTrue(self.security._usable_lan_ip("192.168.1.50"))
+        self.assertFalse(self.security._usable_lan_ip("127.0.0.1"))
+        self.assertFalse(self.security._usable_lan_ip("172.17.0.1"))   # docker bridge
+        self.assertFalse(self.security._usable_lan_ip("fd7a:115c::1"))  # IPv6 → not advertised
+        self.assertFalse(self.security._usable_lan_ip("8.8.8.8"))       # public
+
+    def test_lan_urls_include_token_only_when_enabled(self):
+        from unittest.mock import patch
+
+        self.security.configure("127.0.0.1")
+        self.assertEqual(self.security.access_urls(8765), [])  # loopback: nothing advertised
+        token = self.security.configure("0.0.0.0")
+        with patch.object(self.security, "lan_addresses", return_value=["192.168.1.50"]):
+            urls = self.security.access_urls(8765)
+        self.assertEqual(urls, [f"http://192.168.1.50:8765/?token={token}"])
+
+
+class SettingsValidationTests(unittest.TestCase):
+    def setUp(self):
+        db.init_db()
+
+    def test_garbage_numbers_are_rejected_not_stored(self):
+        with self.assertRaises(ValueError):
+            db.save_settings({"max_parallel_jobs": "lots"})
+
+    def test_numbers_are_clamped(self):
+        self.assertEqual(db.save_settings({"fragments": 99})["fragments"], 8)
+        self.assertEqual(db.save_settings({"max_parallel_jobs": 0})["max_parallel_jobs"], 1)
+        self.assertEqual(db.save_settings({"sleep_requests": "2.5"})["sleep_requests"], 2.5)
+
+    def test_booleans_accept_strings(self):
+        self.assertFalse(db.save_settings({"notify_on_done": "false"})["notify_on_done"])
+        self.assertTrue(db.save_settings({"notify_on_done": "true"})["notify_on_done"])
+
+    def test_rate_limit_format_is_validated(self):
+        self.assertEqual(db.save_settings({"ratelimit": "8M"})["ratelimit"], "8M")
+        self.assertEqual(db.save_settings({"ratelimit": "500K"})["ratelimit"], "500K")
+        self.assertEqual(db.save_settings({"ratelimit": ""})["ratelimit"], "")
+        with self.assertRaises(ValueError):
+            db.save_settings({"ratelimit": "abc"})
+
+    def test_enum_settings_reject_junk(self):
+        with self.assertRaises(ValueError):
+            db.save_settings({"video_quality": "ultra"})
+        with self.assertRaises(ValueError):
+            db.save_settings({"cookie_mode": "maybe"})
+        self.assertEqual(db.save_settings({"video_quality": "best"})["video_quality"], "best")
+
+    def test_legacy_garbage_rows_are_sanitised_on_load(self):
+        conn = db.connect()
+        with conn:
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES ('max_parallel_jobs', '\"lots\"') "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+            )
+        self.assertEqual(db.load_settings()["max_parallel_jobs"], db.DEFAULTS["max_parallel_jobs"])
+
+    def test_strings_are_capped(self):
+        with self.assertRaises(ValueError):
+            db.save_settings({"output_template": "x" * 5000})
+
+
+class JobInputValidationTests(unittest.TestCase):
+    def test_quality_is_validated(self):
+        from fastapi import HTTPException
+
+        from app.server import _clean_quality
+
+        self.assertEqual(_clean_quality("1080"), "1080")
+        self.assertEqual(_clean_quality("best"), "best")
+        self.assertEqual(_clean_quality("2160"), "2160")
+        with self.assertRaises(HTTPException):
+            _clean_quality("ultra")
+
+    def test_download_dir_must_stay_in_home(self):
+        from fastapi import HTTPException
+
+        from app.server import _safe_download_dir
+
+        self.assertTrue(_safe_download_dir("~/Videos/X").startswith("/"))
+        with self.assertRaises(HTTPException):
+            _safe_download_dir("/etc")
+
+    def test_duplicate_urls_are_detected(self):
+        db.init_db()
+        job_id = db.create_job(url="https://dup.test/v", kind="video", quality="1080")
+        from app.server import _already_queued
+
+        self.assertTrue(_already_queued("https://dup.test/v"))
+        db.update_job(job_id, status="done")
+        self.assertFalse(_already_queued("https://dup.test/v"), "finished jobs are not 'queued'")
+        conn = db.connect()
+        with conn:
+            conn.execute("DELETE FROM jobs WHERE id=?", (job_id,))
+
+
+class WorkerResultTests(unittest.TestCase):
+    def setUp(self):
+        db.init_db()
+        from app.worker import Runner
+
+        self.runner = Runner()
+
+    def _job(self, url="https://w.test/1"):
+        job_id = db.create_job(url=url, kind="video", quality="1080")
+        return db.get_job(job_id)
+
+    def test_missing_output_file_is_a_failure_not_a_success(self):
+        from app.engine import EngineResult
+
+        job = self._job()
+        result = EngineResult(ok=True, info={"id": "xyz", "title": "T"}, path="/nonexistent/file.mp4")
+        self.runner._finish_ok(job, result, dict(db.DEFAULTS))
+        refreshed = db.get_job(job["id"])
+        self.assertEqual(refreshed["status"], "failed")
+        self.assertIn("no output file", refreshed["error_message"])
+
+    def test_deleted_job_is_not_resurrected_into_the_library(self):
+        import tempfile
+
+        from app.engine import EngineResult
+
+        job = self._job("https://w.test/deleted")
+        conn = db.connect()
+        with conn:
+            conn.execute("DELETE FROM jobs WHERE id=?", (job["id"],))
+        handle = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
+        handle.write(b"x")
+        handle.close()
+        result = EngineResult(ok=True, info={"id": "gone1", "title": "Gone"}, path=handle.name)
+        self.runner._finish_ok(job, result, dict(db.DEFAULTS))
+        self.assertIsNone(db.get_item("gone1:video"))
+        os.unlink(handle.name)
+
+
+class EntryPointTests(unittest.TestCase):
+    def test_doctor_runs_clean(self):
+        """Catches missing imports in the entry point (sys/os) without starting a server."""
+        from app.__main__ import doctor
+
+        self.assertEqual(doctor(), 0)
+
+    def test_cli_version_returns_zero(self):
+        from app.cli import main
+
+        self.assertEqual(main(["--version"]), 0)
+
+
+class OrphanRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        db.init_db()
+
+    def _job(self, status, pid):
+        job_id = db.create_job(url=f"https://orphan.test/{status}/{pid}", kind="video", quality="1080")
+        conn = db.connect()
+        with conn:
+            conn.execute(
+                "UPDATE jobs SET status=?, runner_pid=? WHERE id=?", (status, pid, job_id)
+            )
+        return job_id
+
+    def test_job_owned_by_live_process_is_left_alone(self):
+        job_id = self._job("running", os.getpid())
+        db.recover_orphans()
+        self.assertEqual(db.get_job(job_id)["status"], "running")
+
+    def test_job_owned_by_dead_process_is_requeued(self):
+        import subprocess
+
+        proc = subprocess.Popen(["true"])
+        proc.wait()
+        job_id = self._job("running", proc.pid)
+        self.assertGreaterEqual(db.recover_orphans(), 1)
+        self.assertEqual(db.get_job(job_id)["status"], "queued")
+
+    def test_job_without_owner_is_requeued(self):
+        job_id = self._job("processing", None)
+        db.recover_orphans()
+        self.assertEqual(db.get_job(job_id)["status"], "queued")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Media Vault
+GenericName=Video & Audio Downloader
+Comment=Queue YouTube videos and audio with a resilient yt-dlp engine
+Exec=/home/hakr/youtube-downloader/run.sh
+Path=/home/hakr/youtube-downloader
+Icon=/home/hakr/youtube-downloader/app/web/favicon.svg
+Terminal=true
+Categories=AudioVideo;Network;
+Keywords=youtube;download;video;audio;mp3;
+StartupNotify=true

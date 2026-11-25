@@ -1,0 +1,571 @@
+"""FastAPI server: JSON API + the local GUI. Bound to 127.0.0.1 by default."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import __version__, db, engine, security, subscriptions
+from .worker import RUNNER
+
+WEB_DIR = Path(__file__).parent / "web"
+URL_RE = re.compile(r"^https?://\S+$", re.I)
+
+app = FastAPI(title="Media Vault", version=__version__, docs_url=None, redoc_url=None)
+app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+
+_update_state: dict = {"running": False, "message": "", "detail": "", "channel": ""}
+_sched_stop = threading.Event()
+
+
+@app.middleware("http")
+async def guard(request, call_next):
+    """Host allowlist + optional token + security headers. See app/security.py."""
+    response = None
+    if not security.host_allowed(request.headers.get("host", "")):
+        response = JSONResponse({"detail": "host not allowed"}, status_code=403)
+
+    if response is None:
+        length = request.headers.get("content-length")
+        if length:
+            try:
+                if int(length) > security.MAX_BODY_BYTES:
+                    response = JSONResponse({"detail": "payload too large"}, status_code=413)
+            except ValueError:
+                response = JSONResponse({"detail": "bad content-length"}, status_code=400)
+
+    if response is None and not security.token_ok(request):
+        response = JSONResponse(
+            {"detail": "authentication required", "hint": "open the URL printed by the launcher"},
+            status_code=401,
+        )
+
+    if response is None:
+        response = await call_next(request)
+
+    # applied to every response, including refusals
+    for key, value in security.security_headers().items():
+        response.headers.setdefault(key, value)
+
+    if response.status_code < 400 and security.CFG.enabled and request.query_params.get("token"):
+        response.set_cookie(
+            security.COOKIE_NAME,
+            security.CFG.token or "",
+            max_age=security.cookie_max_age(),
+            httponly=True,
+            samesite="strict",
+            path="/",
+        )
+    return response
+
+
+
+def _subscription_loop() -> None:
+    """Run due subscriptions while the GUI is open. The systemd timer covers the rest."""
+    _sched_stop.wait(8)
+    while not _sched_stop.is_set():
+        try:
+            settings = db.load_settings()
+            if settings.get("subscriptions_enabled", True):
+                for summary in subscriptions.run_due(wait=False):
+                    if summary.get("created"):
+                        db.add_event(
+                            None,
+                            "info",
+                            f"subscription {summary['id']} queued {summary['created']} new item(s)",
+                        )
+        except Exception as exc:  # never let the scheduler die
+            db.add_event(None, "error", f"subscription scheduler: {exc}")
+        _sched_stop.wait(60)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    db.init_db()
+    db.connect()
+    RUNNER.start()
+    _sched_stop.clear()
+    threading.Thread(target=_subscription_loop, name="subscription-scheduler", daemon=True).start()
+    db.add_event(None, "info", f"app started (v{__version__}, engine {engine.engine_version()})")
+    try:
+        yield
+    finally:
+        _sched_stop.set()
+        RUNNER.stop()
+
+
+app.router.lifespan_context = lifespan
+
+
+
+# ------------------------------------------------------------------ pages
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(WEB_DIR / "index.html")
+
+
+@app.get("/favicon.ico")
+def favicon() -> FileResponse:
+    icon = WEB_DIR / "favicon.svg"
+    if icon.exists():
+        return FileResponse(icon, media_type="image/svg+xml")
+    raise HTTPException(404)
+
+
+# ------------------------------------------------------------------ state
+@app.get("/api/state")
+def state() -> JSONResponse:
+    settings = db.load_settings()
+    jobs = db.list_jobs()
+    payload = {
+        "version": __version__,
+        "health": _health_payload(),
+        "settings": settings,
+        "jobs": jobs,
+        "items": db.list_items(),
+        "subscriptions": subscriptions.list_subs(),
+        "stats": db.stats(),
+        "runner": {"running": RUNNER.running_count()},
+        "engine_update": _update_state,
+        "now": time.time(),
+    }
+    return JSONResponse(payload)
+
+
+@app.get("/api/health")
+def health() -> dict:
+    return _health_payload()
+
+
+def _health_payload() -> dict:
+    payload = engine.health()
+    try:
+        payload["disk_free"] = shutil.disk_usage(str(Path.home())).free
+    except OSError:
+        payload["disk_free"] = None
+    return payload
+
+
+@app.get("/api/access")
+def access(request: Request) -> dict:
+    """LAN URLs (token included) so the app can be used from a phone/tablet."""
+    port = request.url.port or 8765
+    urls = security.access_urls(port)
+    return {
+        "enabled": bool(urls),
+        "bound_to": security.CFG.host,
+        "urls": urls,
+        "token_enabled": bool(security.CFG.enabled),
+        "lan_ips": security.lan_addresses(),
+    }
+
+
+@app.get("/api/events")
+def events(limit: int = 200) -> dict:
+    return {"events": db.recent_events(limit=min(1000, max(1, limit)))}
+
+
+@app.post("/api/restart")
+def restart(payload: dict = Body(default={})) -> dict:
+    """Relaunch this process (used after an engine update). Same port, detached child."""
+    import subprocess
+    import sys
+    import threading
+
+    port = int(payload.get("port") or 8765)
+    host = os.environ.get("MEDIA_VAULT_BIND_HOST") or security.CFG.host or "127.0.0.1"
+    root = str(Path(__file__).resolve().parent.parent)
+    token = security.CFG.token or ""
+
+    def go() -> None:
+        time.sleep(0.4)
+        env = dict(os.environ)
+        env["PYTHONPATH"] = root + os.pathsep + env.get("PYTHONPATH", "")
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "app", "--host", host, "--port", str(port),
+                 "--no-browser", "--wait-port", *(["--token", token] if token else [])],
+                cwd=root,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception:
+            return  # stay alive: a failed relaunch must not take the app down
+        time.sleep(1.2)
+        if proc.poll() is None:  # child is alive → it is safe to hand over
+            os._exit(0)
+
+    thread = threading.Thread(target=go, name="restart", daemon=True)
+    thread.start()
+    return {"ok": True, "port": port}
+
+
+@app.get("/api/jobs/{job_id}/log")
+def job_log(job_id: int, limit: int = 150) -> dict:
+    job = db.get_job(job_id)
+    if not job:
+        raise HTTPException(404, "job not found")
+    return {"job": job, "events": db.job_events(job_id, limit=limit)}
+
+
+# ------------------------------------------------------------------ jobs
+QUALITY_VALUES = {"best"} | {str(h) for h in (4320, 2160, 1440, 1080, 720, 480, 360, 240, 144)}
+ACTIVE_STATUSES = "('queued','running','processing','retry_wait','needs_auth')"
+
+
+def _clean_urls(raw) -> list[str]:
+    if isinstance(raw, str):
+        candidates = re.split(r"[\s,]+", raw)
+    elif isinstance(raw, list):
+        candidates = [str(x) for x in raw]
+    else:
+        candidates = []
+    seen, out = set(), []
+    for cand in candidates:
+        cand = cand.strip().strip("'\"")
+        if not cand or cand in seen:
+            continue
+        if not URL_RE.match(cand):
+            raise HTTPException(400, f"not an http(s) URL: {cand[:120]}")
+        if len(cand) > 2000:
+            raise HTTPException(400, "URL too long")
+        seen.add(cand)
+        out.append(cand)
+    if not out:
+        raise HTTPException(400, "no URLs given")
+    return out
+
+
+def _clean_quality(raw, fallback: str = "1080") -> str:
+    value = str(raw or fallback).strip().lower()
+    if value in QUALITY_VALUES:
+        return value
+    if value.isdigit() and 144 <= int(value) <= 4320:
+        return value
+    raise HTTPException(400, f"unsupported quality: {value[:20]!r} (use best or 144-4320)")
+
+
+def _safe_download_dir(raw) -> str:
+    path = os.path.abspath(os.path.expanduser(str(raw)))
+    home = os.path.abspath(os.path.expanduser("~"))
+    if not (path == home or path.startswith(home + os.sep)):
+        raise HTTPException(400, "download_dir must be inside your home directory")
+    return path
+
+
+def _already_queued(url: str) -> bool:
+    row = db.connect().execute(
+        f"SELECT 1 FROM jobs WHERE url=? AND status IN {ACTIVE_STATUSES} LIMIT 1", (url,)
+    ).fetchone()
+    return row is not None
+
+
+@app.post("/api/jobs")
+def add_jobs(payload: dict = Body(...)) -> dict:
+    settings = db.load_settings()
+    urls = _clean_urls(payload.get("url") or payload.get("urls"))
+    kind = payload.get("kind") or settings["default_kind"]
+    if kind not in ("video", "audio"):
+        raise HTTPException(400, "kind must be video or audio")
+    quality = _clean_quality(payload.get("quality"), str(settings.get("video_quality") or "1080"))
+    playlist = bool(payload.get("playlist", settings.get("playlist")))
+    job_options = {}
+    if payload.get("embed_thumbnail") is not None:
+        job_options["embed_thumbnail"] = bool(payload["embed_thumbnail"])
+    if payload.get("embed_metadata") is not None:
+        job_options["embed_metadata"] = bool(payload["embed_metadata"])
+    if payload.get("sponsorblock") is not None:
+        job_options["sponsorblock"] = bool(payload["sponsorblock"])
+    if payload.get("format_override"):
+        job_options["format"] = str(payload["format_override"])[:200]
+    if payload.get("audio_format"):
+        job_options["audio_format"] = str(payload["audio_format"])[:10]
+    if payload.get("download_dir"):
+        job_options["download_dir"] = _safe_download_dir(payload["download_dir"])
+
+    created, errors, skipped = [], [], []
+    for url in urls:
+        targets: list[dict] = []
+        if playlist:
+            try:
+                targets = engine.expand_playlist(url, settings)
+            except Exception as exc:  # surface, don't swallow
+                errors.append({"url": url, "error": str(exc)[:300]})
+                continue
+        else:
+            targets = [{"url": url}]
+
+        for entry in targets:
+            target_url = entry.get("url")
+            if not target_url:
+                continue
+            if _already_queued(target_url):
+                skipped.append({"url": target_url, "reason": "already in the queue"})
+                continue
+            job_id = db.create_job(
+                url=target_url,
+                kind=kind,
+                quality=quality,
+                max_attempts=int(settings.get("max_attempts") or 4),
+                playlist_title=entry.get("playlist_title"),
+                playlist_index=entry.get("playlist_index"),
+                options=job_options,
+            )
+            created.append({"id": job_id, "url": target_url, "title": entry.get("title")})
+            db.add_event(job_id, "info", f"queued ({kind}/{quality})")
+    return {"created": created, "errors": errors, "skipped": skipped}
+
+
+@app.post("/api/jobs/retry-failed")
+def retry_failed() -> dict:
+    rows = db.connect().execute(
+        "SELECT id FROM jobs WHERE status IN ('failed','needs_auth','cancelled')"
+    ).fetchall()
+    for row in rows:
+        RUNNER.retry(row["id"])
+    return {"ok": True, "retried": len(rows)}
+
+
+@app.post("/api/jobs/clear-finished")
+def clear_finished() -> dict:
+    conn = db.connect()
+    with conn:
+        cur = conn.execute("DELETE FROM jobs WHERE status IN ('done','cancelled')")
+    db.add_event(None, "info", f"cleared {cur.rowcount} finished job(s) from the queue")
+    return {"ok": True, "removed": cur.rowcount}
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+def cancel_job(job_id: int) -> dict:
+    if not RUNNER.cancel(job_id):
+        raise HTTPException(409, "job cannot be cancelled")
+    return {"ok": True}
+
+
+@app.post("/api/jobs/{job_id}/retry")
+def retry_job(job_id: int) -> dict:
+    if not RUNNER.retry(job_id):
+        raise HTTPException(404, "job not found")
+    return {"ok": True}
+
+
+@app.delete("/api/jobs/{job_id}")
+def delete_job(job_id: int) -> dict:
+    job = db.get_job(job_id)
+    if not job:
+        raise HTTPException(404, "job not found")
+    if job["status"] in ("running", "processing"):
+        RUNNER.cancel(job_id)
+    conn = db.connect()
+    with conn:
+        conn.execute("DELETE FROM jobs WHERE id=?", (job_id,))
+    db.add_event(None, "info", f"job {job_id} removed from queue (library record kept)")
+    return {"ok": True}
+
+
+@app.post("/api/jobs/{job_id}/open")
+def open_job(job_id: int) -> dict:
+    job = db.get_job(job_id)
+    if not job:
+        raise HTTPException(404, "job not found")
+    target = job.get("output_path")
+    if not target:
+        raise HTTPException(409, "job has no output file")
+    return _reveal(target)
+
+
+@app.post("/api/jobs/{job_id}/play")
+def play_job(job_id: int) -> dict:
+    job = db.get_job(job_id)
+    if not job or not job.get("output_path"):
+        raise HTTPException(409, "job has no output file")
+    return _reveal(job["output_path"], open_file=True)
+
+
+def _reveal(path: str, open_file: bool = False) -> dict:
+    if not os.path.exists(path):
+        raise HTTPException(404, f"missing on disk: {path}")
+    folder = path if os.path.isdir(path) else os.path.dirname(path) or "."
+    target = path if open_file else folder
+    try:
+        subprocess.Popen(
+            ["xdg-open", target],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise HTTPException(500, f"could not open: {exc}") from exc
+    return {"ok": True, "folder": folder}
+
+
+# ------------------------------------------------------------------ inspect
+@app.post("/api/probe")
+def probe(payload: dict = Body(...)) -> dict:
+    settings = db.load_settings()
+    urls = _clean_urls(payload.get("url"))
+    out = []
+    for url in urls[:3]:
+        try:
+            out.append({"url": url, "ok": True, "data": engine.probe(url, settings)})
+        except Exception as exc:
+            from .classify import classify
+
+            cls = classify(str(exc))
+            out.append(
+                {
+                    "url": url,
+                    "ok": False,
+                    "error": str(exc)[:500],
+                    "error_class": cls.error_class,
+                    "hint": cls.hint,
+                }
+            )
+    return {"results": out, "health": engine.health()}
+
+
+# ------------------------------------------------------------------ settings
+@app.post("/api/settings")
+def update_settings(payload: dict = Body(...)) -> dict:
+    unknown = set(payload) - set(db.DEFAULTS)
+    if unknown:
+        raise HTTPException(400, f"unknown settings: {sorted(unknown)}")
+    try:
+        saved = db.save_settings(payload)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    db.add_event(None, "info", f"settings updated: {', '.join(sorted(payload))}")
+    return {"settings": saved}
+
+
+# ------------------------------------------------------------------ library
+@app.post("/api/items/{item_key}/open")
+def open_item(item_key: str) -> dict:
+    item = db.get_item(item_key)
+    if not item:
+        raise HTTPException(404, "item not found")
+    return _reveal(item["path"] or "")
+
+
+@app.post("/api/items/{item_key}/play")
+def play_item(item_key: str) -> dict:
+    item = db.get_item(item_key)
+    if not item or not item.get("path"):
+        raise HTTPException(404, "item not found")
+    return _reveal(item["path"], open_file=True)
+
+
+@app.delete("/api/items/{item_key}")
+def delete_item(item_key: str, remove_file: bool = False) -> dict:
+    item = db.delete_item(item_key, remove_file=remove_file)
+    if not item:
+        raise HTTPException(404, "item not found")
+    return {"ok": True, "removed_file": bool(remove_file)}
+
+
+# ------------------------------------------------------------------ subscriptions
+@app.get("/api/subscriptions")
+def get_subscriptions() -> dict:
+    return {
+        "subscriptions": subscriptions.list_subs(),
+        "timer": subscriptions.timer_status(),
+    }
+
+
+@app.post("/api/subscriptions")
+def create_subscription(payload: dict = Body(...)) -> dict:
+    urls = _clean_urls(payload.get("url"))
+    try:
+        sub_id = subscriptions.create_sub(
+            url=urls[0],
+            name=str(payload.get("name") or "").strip()[:120],
+            kind=str(payload.get("kind") or "video"),
+            quality=str(payload.get("quality") or "1080"),
+            interval_minutes=int(payload.get("interval_minutes") or 360),
+            scan_limit=int(payload.get("scan_limit") or 30),
+            max_new=int(payload.get("max_new") or 10),
+            max_duration=int(payload.get("max_duration") or 0),
+            min_duration=int(payload.get("min_duration") or 0),
+            skip_live=bool(payload.get("skip_live", True)),
+            destination=str(payload.get("destination") or ""),
+            enabled=bool(payload.get("enabled", True)),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"ok": True, "id": sub_id, "subscriptions": subscriptions.list_subs()}
+
+
+@app.post("/api/subscriptions/{sub_id}")
+def patch_subscription(sub_id: int, payload: dict = Body(...)) -> dict:
+    sub = subscriptions.update_sub(sub_id, **payload)
+    if not sub:
+        raise HTTPException(404, "subscription not found")
+    return {"ok": True, "subscription": sub}
+
+
+@app.delete("/api/subscriptions/{sub_id}")
+def remove_subscription(sub_id: int) -> dict:
+    if not subscriptions.delete_sub(sub_id):
+        raise HTTPException(404, "subscription not found")
+    return {"ok": True}
+
+
+@app.post("/api/subscriptions/{sub_id}/run")
+def run_subscription_now(sub_id: int) -> dict:
+    if not subscriptions.get_sub(sub_id):
+        raise HTTPException(404, "subscription not found")
+    threading.Thread(
+        target=lambda: subscriptions.run_due(force_ids=[sub_id]), name=f"sub-run-{sub_id}", daemon=True
+    ).start()
+    return {"ok": True, "started": True}
+
+
+@app.post("/api/subscriptions/timer/install")
+def install_subscription_timer(payload: dict = Body(default={})) -> dict:
+    return subscriptions.install_timer(int(payload.get("every") or 30))
+
+
+@app.post("/api/subscriptions/timer/uninstall")
+def uninstall_subscription_timer() -> dict:
+    return subscriptions.uninstall_timer()
+
+
+# ------------------------------------------------------------------ engine
+@app.post("/api/engine/update")
+def engine_update(payload: dict = Body(default={})) -> dict:
+    global _update_state
+    channel = str(payload.get("channel") or db.load_settings().get("engine_channel") or "stable")
+    if _update_state.get("running"):
+        return {"ok": False, "message": "an update is already running", "state": _update_state}
+    _update_state = {"running": True, "message": "updating engine…", "detail": "", "channel": channel}
+
+    import threading
+
+    def work() -> None:
+        global _update_state
+        result = engine.update_engine(channel)
+        _update_state = {
+            "running": False,
+            "message": result.get("message", ""),
+            "detail": result.get("detail", "")[-1200:],
+            "channel": channel,
+            "ok": result.get("ok", False),
+            "seconds": result.get("seconds"),
+            "finished_at": time.time(),
+        }
+        db.add_event(None, "info" if result.get("ok") else "error", result.get("message", ""))
+
+    threading.Thread(target=work, name="engine-update", daemon=True).start()
+    return {"ok": True, "started": True, "channel": channel}

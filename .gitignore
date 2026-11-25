@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+
+# Runtime data — never in a repo
+*.db
+*.db-wal
+*.db-shm
+data/
+docs/*.tmp
+
+# Credentials: cookies are live session tokens
+cookies.txt
+*.cookies

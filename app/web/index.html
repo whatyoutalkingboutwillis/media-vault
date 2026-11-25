@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Media Vault — downloader</title>
+<link rel="icon" href="/static/favicon.svg" />
+<link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+<div class="shell">
+
+  <header class="top">
+    <div class="brand"><span class="logo">▶</span> Media Vault</div>
+    <span class="small mono" id="app-version"></span>
+    <div class="spacer"></div>
+    <span class="chip" id="chip-engine" title="yt-dlp engine version">engine …</span>
+    <span class="chip" id="chip-stack" title="ffmpeg and JavaScript runtime">…</span>
+    <span class="chip" id="chip-queue" title="queue state">idle</span>
+  </header>
+
+  <section class="capture">
+    <textarea id="urls" spellcheck="false"
+      placeholder="Paste video, Shorts, playlist or channel URLs — one per line&#10;https://www.youtube.com/watch?v=…"></textarea>
+    <div class="controls">
+      <div class="segmented" id="kind-toggle">
+        <button data-kind="video" class="active">Video</button>
+        <button data-kind="audio">Audio</button>
+      </div>
+
+      <select id="quality" title="Maximum video resolution">
+        <option value="best">Best available</option>
+        <option value="2160">4K · 2160p</option>
+        <option value="1440">1440p</option>
+        <option value="1080" selected>1080p</option>
+        <option value="720">720p</option>
+        <option value="480">480p</option>
+        <option value="360">360p</option>
+      </select>
+
+      <select id="audio-format" title="Audio format" style="display:none">
+        <option value="mp3" selected>MP3</option>
+        <option value="m4a">M4A</option>
+        <option value="opus">Opus</option>
+        <option value="wav">WAV</option>
+      </select>
+
+      <label class="toggle"><input type="checkbox" id="playlist" /> whole playlist</label>
+
+      <div class="spacer"></div>
+      <button class="btn" id="btn-inspect" title="Fetch metadata without downloading">Inspect</button>
+      <button class="btn primary" id="btn-add">Add to queue</button>
+    </div>
+  </section>
+
+  <nav class="tabs" id="tabs">
+    <button data-tab="queue" class="active">Queue <span class="count" id="count-queue">0</span></button>
+    <button data-tab="library">Library <span class="count" id="count-library">0</span></button>
+    <button data-tab="subscriptions">Subscriptions <span class="count" id="count-subs">0</span></button>
+    <button data-tab="settings">Settings</button>
+    <button data-tab="diagnostics">Diagnostics</button>
+  </nav>
+
+  <section class="panel active" id="panel-queue">
+    <div class="controls" style="margin-bottom:10px">
+      <button class="btn small" id="btn-retry-failed">Retry failed</button>
+      <button class="btn small" id="btn-clear-finished">Clear finished</button>
+      <span class="small" id="queue-summary"></span>
+    </div>
+    <div id="queue-list"><div class="empty">Queue is empty — paste a link above.</div></div>
+  </section>
+
+  <section class="panel" id="panel-library">
+    <div class="controls" style="margin-bottom:12px">
+      <input type="text" id="library-search" placeholder="Search title or channel…" style="flex:1;max-width:360px" />
+      <span class="small" id="library-summary"></span>
+    </div>
+    <div id="library-grid" class="grid"></div>
+  </section>
+
+  <section class="panel" id="panel-subscriptions">
+    <fieldset style="margin-bottom:14px">
+      <legend>New subscription</legend>
+      <div class="field">
+        <label for="sub-url">Channel, playlist or Shorts URL</label>
+        <input type="text" id="sub-url" class="mono" placeholder="https://www.youtube.com/@channel/videos" />
+      </div>
+      <div class="inline" style="flex-wrap:wrap">
+        <div class="field" style="flex:2;min-width:180px"><label for="sub-name">Label (optional)</label>
+          <input type="text" id="sub-name" placeholder="e.g. Blender open movies" /></div>
+        <div class="field" style="flex:1;min-width:120px"><label for="sub-kind">Mode</label>
+          <select id="sub-kind"><option value="video">Video</option><option value="audio">Audio</option></select></div>
+        <div class="field" style="flex:1;min-width:120px"><label for="sub-quality">Quality</label>
+          <select id="sub-quality">
+            <option value="best">Best</option><option value="2160">2160p</option>
+            <option value="1440">1440p</option><option value="1080" selected>1080p</option>
+            <option value="720">720p</option><option value="480">480p</option>
+          </select></div>
+        <div class="field" style="flex:1;min-width:130px"><label for="sub-interval">Check every</label>
+          <select id="sub-interval">
+            <option value="60">1 hour</option><option value="180">3 hours</option>
+            <option value="360" selected>6 hours</option><option value="720">12 hours</option>
+            <option value="1440">24 hours</option>
+          </select></div>
+      </div>
+      <div class="inline" style="flex-wrap:wrap">
+        <div class="field" style="flex:1;min-width:130px"><label for="sub-max-new">Max new / run</label>
+          <input type="number" id="sub-max-new" value="10" min="1" max="100" /></div>
+        <div class="field" style="flex:1;min-width:130px"><label for="sub-max-duration">Max length (min, 0 = any)</label>
+          <input type="number" id="sub-max-duration" value="0" min="0" /></div>
+        <div class="field" style="flex:2;min-width:180px"><label for="sub-destination">Folder (optional)</label>
+          <input type="text" id="sub-destination" class="mono" placeholder="defaults to the global folder" /></div>
+      </div>
+      <div class="controls">
+        <label class="toggle"><input type="checkbox" id="sub-skip-live" checked /> skip live streams</label>
+        <div class="spacer"></div>
+        <button class="btn primary" id="btn-add-sub">Add subscription</button>
+      </div>
+      <p class="small" style="margin:10px 0 0">
+        Each subscription keeps its own archive, so a video is only ever downloaded once.
+        Runs while the app is open; use the timer below to run when it isn't.
+      </p>
+    </fieldset>
+
+    <div id="subs-list"></div>
+
+    <fieldset style="margin-top:14px">
+      <legend>Background runs</legend>
+      <label class="toggle" style="margin-bottom:10px">
+        <input type="checkbox" id="s-subscriptions_enabled" /> check subscriptions while the app is open
+      </label>
+      <div class="controls">
+        <button class="btn" id="btn-timer-install">Install auto-run timer</button>
+        <button class="btn" id="btn-timer-uninstall">Remove timer</button>
+        <span class="small" id="timer-status"></span>
+      </div>
+    </fieldset>
+  </section>
+
+  <section class="panel" id="panel-settings">
+    <div class="settings-grid">
+      <fieldset>
+        <legend>Destination &amp; defaults</legend>
+        <div class="field">
+          <label for="s-download_dir">Download folder</label>
+          <input type="text" id="s-download_dir" />
+        </div>
+        <div class="field">
+          <label for="s-output_template">Filename template</label>
+          <input type="text" id="s-output_template" class="mono" />
+          <span class="hint">Keep <code>[%(id)s]</code> — it is what makes dedupe and repair reliable.</span>
+        </div>
+        <div class="field">
+          <label for="s-default_kind">Default mode</label>
+          <select id="s-default_kind"><option value="video">Video</option><option value="audio">Audio</option></select>
+        </div>
+        <div class="inline">
+          <div class="field" style="flex:1"><label for="s-video_quality">Video quality</label>
+            <select id="s-video_quality">
+              <option value="best">Best</option><option value="2160">2160p</option>
+              <option value="1440">1440p</option><option value="1080">1080p</option>
+              <option value="720">720p</option><option value="480">480p</option>
+              <option value="360">360p</option><option value="240">240p</option>
+              <option value="144">144p</option>
+            </select></div>
+          <div class="field" style="flex:1"><label for="s-audio_format">Audio format</label>
+            <select id="s-audio_format"><option>mp3</option><option>m4a</option><option>opus</option><option>wav</option></select></div>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>Anti-block</legend>
+        <div class="field">
+          <label for="s-cookie_mode">Cookies</label>
+          <select id="s-cookie_mode">
+            <option value="off">Off (most public videos work)</option>
+            <option value="browser">Read from a browser profile</option>
+            <option value="file">Use an exported cookies.txt</option>
+          </select>
+          <span class="hint">Needed for age-gated, member-only or "confirm you're not a bot" walls.</span>
+        </div>
+        <div class="field" id="wrap-cookie_browser">
+          <label for="s-cookie_browser">Browser</label>
+          <select id="s-cookie_browser">
+            <option>firefox</option><option>chrome</option><option>chromium</option>
+            <option>brave</option><option>edge</option><option>opera</option><option>vivaldi</option>
+          </select>
+        </div>
+        <div class="field" id="wrap-cookie_file" style="display:none">
+          <label for="s-cookie_file">cookies.txt path</label>
+          <input type="text" id="s-cookie_file" class="mono" placeholder="/home/you/cookies.txt" />
+          <span class="hint">Never shared, never logged, never committed.</span>
+        </div>
+        <div class="field">
+          <label for="s-client_ladder">Player client ladder</label>
+          <input type="text" id="s-client_ladder" class="mono" />
+          <span class="hint">Tried in order when YouTube blocks a client. Verified working: default, web_embedded, mweb, android_vr.</span>
+        </div>
+        <div class="field">
+          <label for="s-impersonate">TLS impersonation</label>
+          <select id="s-impersonate">
+            <option value="">Automatic (fallback only)</option>
+            <option value="chrome">Always: Chrome</option>
+            <option value="safari">Always: Safari</option>
+            <option value="firefox">Always: Firefox</option>
+          </select>
+          <span class="hint">Automatic means impersonation is used only as the last ladder rung — it works, but adds ~40 s per extraction.</span>
+        </div>
+        <div class="inline" style="gap:16px;flex-wrap:wrap">
+          <label class="toggle"><input type="checkbox" id="s-remote_components" /> fetch JS challenge solvers</label>
+          <label class="toggle"><input type="checkbox" id="s-impersonate_fallback" /> impersonation fallback</label>
+        </div>
+        <div class="field" style="margin-top:10px">
+          <label for="s-js_runtime">JavaScript runtime</label>
+          <select id="s-js_runtime">
+            <option value="auto">Auto-detect (recommended)</option>
+            <option value="node">node</option>
+            <option value="deno">deno</option>
+            <option value="off">Off</option>
+          </select>
+          <span class="hint">Solving YouTube signatures unlocks higher-quality streams.</span>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>Politeness &amp; retries</legend>
+        <div class="inline">
+          <div class="field" style="flex:1"><label for="s-max_parallel_jobs">Parallel jobs</label>
+            <input type="number" id="s-max_parallel_jobs" min="1" max="6" /></div>
+          <div class="field" style="flex:1"><label for="s-fragments">Fragments / job</label>
+            <input type="number" id="s-fragments" min="1" max="8" /></div>
+        </div>
+        <div class="inline">
+          <div class="field" style="flex:1"><label for="s-ratelimit">Rate limit</label>
+            <input type="text" id="s-ratelimit" placeholder="e.g. 8M (blank = off)" /></div>
+          <div class="field" style="flex:1"><label for="s-sleep_requests">Sleep between requests</label>
+            <input type="number" id="s-sleep_requests" step="0.25" min="0" max="30" /></div>
+        </div>
+        <div class="field"><label for="s-max_attempts">Max attempts per job</label>
+          <input type="number" id="s-max_attempts" min="1" max="10" /></div>
+        <div class="field"><label for="s-playlist_limit">Max entries per playlist</label>
+          <input type="number" id="s-playlist_limit" min="1" max="500" /></div>
+        <div class="field"><label for="s-proxy">Proxy</label>
+          <input type="text" id="s-proxy" class="mono" placeholder="socks5://127.0.0.1:9050" /></div>
+        <label class="toggle"><input type="checkbox" id="s-restrict_filenames" /> ASCII-safe filenames</label>
+      </fieldset>
+
+      <fieldset>
+        <legend>Post-processing</legend>
+        <label class="toggle" style="margin-bottom:8px"><input type="checkbox" id="s-embed_thumbnail" /> embed thumbnail</label><br />
+        <label class="toggle" style="margin-bottom:8px"><input type="checkbox" id="s-embed_metadata" /> embed metadata &amp; chapters</label><br />
+        <label class="toggle" style="margin-bottom:8px"><input type="checkbox" id="s-sponsorblock" /> strip sponsor segments</label><br />
+        <label class="toggle" style="margin-bottom:8px"><input type="checkbox" id="s-playlist" /> treat added URLs as playlists</label><br />
+        <label class="toggle" style="margin-bottom:8px"><input type="checkbox" id="s-verbose_logging" /> verbose engine log (per job)</label><br />
+        <label class="toggle" style="margin-bottom:8px"><input type="checkbox" id="s-notify_on_done" /> desktop notifications</label>
+        <p class="small" style="margin:14px 0 0">Video is never re-encoded: streams are merged/remuxed (mp4, falling back to mkv). Audio extraction is the only encode, and only when you ask for it.</p>
+        <div class="field" style="margin-top:14px">
+          <label for="s-engine_channel">Engine channel</label>
+          <select id="s-engine_channel"><option value="stable">stable</option><option value="nightly">nightly (newer fixes, occasional breakage)</option></select>
+        </div>
+      </fieldset>
+    </div>
+
+    <div class="controls" style="margin-top:16px">
+      <button class="btn primary" id="btn-save-settings">Save settings</button>
+      <button class="btn" id="btn-reload-settings">Reload</button>
+      <span class="small" id="settings-status"></span>
+    </div>
+  </section>
+
+  <section class="panel" id="panel-diagnostics">
+    <fieldset style="margin-bottom:14px">
+      <legend>Engine</legend>
+      <div class="kv" id="diag-kv"></div>
+      <div class="controls" style="margin-top:12px">
+        <button class="btn primary" id="btn-update-engine">Update engine</button>
+        <button class="btn" id="btn-restart">Relaunch app</button>
+        <span class="small" id="update-status"></span>
+      </div>
+      <p class="small" style="margin-top:10px">
+        In this domain a stale engine <em>is</em> the bug. Update first, then debug.
+      </p>
+    </fieldset>
+    <fieldset style="margin-bottom:14px" id="remote-access-card">
+      <legend>Remote access</legend>
+      <div id="access-urls" class="mono small">checking…</div>
+      <div class="controls" style="margin-top:8px">
+        <button class="btn small" id="btn-copy-access" style="display:none">Copy URL</button>
+        <span class="small" id="access-note"></span>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>Activity log</legend>
+      <div class="logbox" id="event-log">loading…</div>
+    </fieldset>
+  </section>
+</div>
+
+<dialog id="dialog">
+  <h3 id="dialog-title">Details</h3>
+  <div id="dialog-body"></div>
+  <div class="controls" style="justify-content:flex-end;margin-top:14px">
+    <button class="btn" id="dialog-close">Close</button>
+  </div>
+</dialog>
+
+<div class="toasts" id="toasts"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

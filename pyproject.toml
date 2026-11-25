@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "media-vault-downloader"
+version = "1.1.0"
+description = "A local, queue-based YouTube video & audio downloader built on yt-dlp's Python API"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Raidel Rodriguez" }]
+keywords = ["yt-dlp", "youtube", "downloader", "gui", "fastapi"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Environment :: Web Environment",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Video",
+]
+dependencies = [
+    "yt-dlp[default,curl-cffi]>=2026.11.23",
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+]
+
+[project.scripts]
+media-vault = "app.cli:main"
+
+[tool.setuptools]
+packages = ["app"]
+
+[tool.setuptools.package-data]
+app = ["web/*"]
