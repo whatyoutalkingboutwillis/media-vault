@@ -45,6 +45,8 @@ The server binds **127.0.0.1** by default, so nothing is exposed to the network 
 - **Playlists/channels**: expanded into one job per entry, hard-capped by *Max entries per playlist*.
 - **Subscriptions**: a channel/playlist as a *source* with filters, a schedule and its own archive.
 - **Library search**, play/reveal buttons, per-job logs.
+- **Play** opens the file in your desktop player; **Preview** streams it in the browser
+  (Range requests, so seeking works) — the same thing works from your phone over LAN.
 - **Bulk queue actions**: retry everything that failed, clear everything finished.
 - **Per-job verbose log** toggle (off by default) for when the engine misbehaves.
 - **Optional desktop notifications** when a download finishes or needs attention.
@@ -78,6 +80,17 @@ The launcher prints the URL with the token. **Diagnostics → Remote access** li
 address with a copy button — open it once on the phone and the HttpOnly cookie keeps you signed
 in. Only enable this on a network you trust: the token is the only thing between a device on
 your Wi-Fi and your library.
+
+## Playback
+
+- **Play** asks the desktop to open the file (`xdg-open`, falling back to `gio open`). It only
+  works when the server runs inside your graphical session — launched from the menu entry or a
+  terminal in your desktop. Started from SSH or a service it returns a clear explanation instead
+  of pretending it worked.
+- **Preview** plays the file in the browser: `GET /api/media/<item_key>` streams it with
+  `Range` support, so seeking works. No transcoding — the browser has to decode the codec
+  (H.264/AAC, VP9/Opus, AV1 and MP3 are safe; some exotic codecs are not).
+- Both are also available on the job rows in the queue, for finished downloads.
 
 ## Subscriptions (auto-download new uploads)
 

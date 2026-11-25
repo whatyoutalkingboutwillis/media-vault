@@ -158,7 +158,11 @@ function jobRow(job) {
     buttons.push(`<button class="btn small" data-action="retry" data-id="${job.id}">Retry</button>`);
   }
   if (st === 'done' && job.output_path) {
+    const key = job.video_id ? `${job.video_id}:${job.kind}` : '';
     buttons.push(`<button class="btn small" data-action="play" data-id="${job.id}">Play</button>`);
+    if (key) {
+      buttons.push(`<button class="btn small" data-action="preview" data-key="${esc(key)}" data-kind="${esc(job.kind)}" data-title="${esc(job.title || '')}" data-job="${job.id}">Preview</button>`);
+    }
     buttons.push(`<button class="btn small" data-action="open" data-id="${job.id}">Folder</button>`);
   }
   buttons.push(`<button class="btn small" data-action="log" data-id="${job.id}" title="Job log">Log</button>`);
@@ -235,8 +239,9 @@ function renderLibrary() {
       </div>
       <div class="row">
         <button class="btn small" data-action="play-item" data-id="${esc(it.item_key)}">Play</button>
+        <button class="btn small" data-action="preview-item" data-key="${esc(it.item_key)}" data-kind="${esc(it.kind)}" data-title="${esc(it.title || '')}">Preview</button>
         <button class="btn small" data-action="open-item" data-id="${esc(it.item_key)}">Folder</button>
-        <button class="btn small danger" data-action="forget-item" data-id="${esc(it.item_key)}" data-path="${esc(it.path)}">Forget</button>
+        <button class="btn small danger" data-action="forget-item" data-id="${esc(it.item_key)}" data-path="${esc(it.path)}" title="Remove from library (file stays on disk)">×</button>
       </div>
     </div>`;
   }).join('');
@@ -564,6 +569,63 @@ async function showJobLog(id) {
   }
 }
 
+let playerContext = null;
+
+function openPreview(key, kind, title, jobId) {
+  if (!key) return toast('No library file for this job', 'error');
+  playerContext = { key, kind: kind || 'video', jobId: jobId || null };
+  const video = $('#player-video');
+  const audio = $('#player-audio');
+  const src = `/api/media/${encodeURIComponent(key)}`;
+
+  video.pause();
+  audio.pause();
+  video.removeAttribute('src');
+  audio.removeAttribute('src');
+  video.style.display = 'none';
+  audio.style.display = 'none';
+  video.onerror = () => {
+    $('#player-note').textContent = 'This browser cannot decode this file — use “Open in system player”.';
+    video.style.display = 'none';
+  };
+
+  $('#player-title').textContent = title || 'Preview';
+  $('#player-note').textContent = 'streaming from your library';
+  if (playerContext.kind === 'audio') {
+    audio.src = src;
+    audio.style.display = '';
+    audio.play().catch(() => {});
+  } else {
+    video.src = src;
+    video.style.display = '';
+    video.play().catch(() => {});
+  }
+  $('#player').showModal();
+}
+
+function closePreview() {
+  const video = $('#player-video');
+  const audio = $('#player-audio');
+  video.pause();
+  audio.pause();
+  video.removeAttribute('src');
+  audio.removeAttribute('src');
+  video.load?.();
+  audio.load?.();
+  playerContext = null;
+}
+
+async function openInSystemPlayer() {
+  if (!playerContext) return;
+  const { key, jobId } = playerContext;
+  try {
+    if (jobId) await api(`/api/jobs/${jobId}/play`, 'POST', {});
+    else await api(`/api/items/${encodeURIComponent(key)}/play`, 'POST', {});
+  } catch (err) {
+    toast(err.message, 'error', 9000);
+  }
+}
+
 async function jobAction(action, id) {
   try {
     if (action === 'cancel') await api(`/api/jobs/${id}/cancel`, 'POST', {});
@@ -704,11 +766,18 @@ document.addEventListener('DOMContentLoaded', () => {
   $('#panel-settings').addEventListener('change', () => { settingsDirty = true; });
 
   $('#dialog-close').addEventListener('click', () => $('#dialog').close());
+  $('#btn-player-close').addEventListener('click', closePreview);
+  $('#player').addEventListener('close', closePreview);
+  $('#btn-player-external').addEventListener('click', openInSystemPlayer);
 
   document.body.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-action]');
     if (!btn) return;
     const { action, id } = btn.dataset;
+    if (['preview', 'preview-item'].includes(action)) {
+      return openPreview(btn.dataset.key, btn.dataset.kind, btn.dataset.title,
+        btn.dataset.job ? Number(btn.dataset.job) : null);
+    }
     if (['cancel', 'retry', 'open', 'play', 'delete', 'log'].includes(action)) return jobAction(action, Number(id));
     if (['sub-run', 'sub-toggle', 'sub-delete'].includes(action)) return subAction(action, Number(id));
     if (action === 'open-item') {

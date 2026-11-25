@@ -773,5 +773,52 @@ class OrphanRecoveryTests(unittest.TestCase):
         self.assertEqual(db.get_job(job_id)["status"], "queued")
 
 
+class PlaybackTests(unittest.TestCase):
+    def test_range_bounds(self):
+        from app.server import _range_bounds
+
+        self.assertEqual(_range_bounds("", 100), (0, 99, 200))
+        self.assertEqual(_range_bounds("bytes=0-9", 100), (0, 9, 206))
+        self.assertEqual(_range_bounds("bytes=10-", 100), (10, 99, 206))
+        self.assertEqual(_range_bounds("bytes=-10", 100), (90, 99, 206))
+        self.assertEqual(_range_bounds("bytes=95-500", 100), (95, 99, 206))  # clamped
+        for bad in ("bytes=100-", "bytes=5-4", "bytes=abc", "bytes=-", "items=0-5"):
+            with self.assertRaises(ValueError):
+                _range_bounds(bad, 100)
+
+    def test_graphical_session_detection(self):
+        import os
+        from unittest.mock import patch
+
+        from app.server import _graphical_session
+
+        with patch.dict(os.environ, {"DISPLAY": "", "WAYLAND_DISPLAY": ""}, clear=False):
+            available, hint = _graphical_session()
+        self.assertFalse(available)
+        self.assertTrue(hint)
+        with patch.dict(os.environ, {"DISPLAY": ":0"}, clear=False):
+            self.assertTrue(_graphical_session()[0])
+
+    def test_open_refuses_without_a_session(self):
+        import os
+        import tempfile
+        from unittest.mock import patch
+
+        from fastapi import HTTPException
+
+        from app.server import _reveal
+
+        handle = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False)
+        handle.close()
+        try:
+            with patch.dict(os.environ, {"DISPLAY": "", "WAYLAND_DISPLAY": ""}, clear=False):
+                with self.assertRaises(HTTPException) as ctx:
+                    _reveal(handle.name, open_file=True)
+            self.assertEqual(ctx.exception.status_code, 409)
+            self.assertIn("desktop session", ctx.exception.detail)
+        finally:
+            os.unlink(handle.name)
+
+
 if __name__ == "__main__":
     unittest.main()

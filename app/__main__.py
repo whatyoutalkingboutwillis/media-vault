@@ -73,6 +73,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Serving {url}  (Ctrl+C to quit)")
     if token:
         print("Access token required. Open the URL above once; the browser keeps a cookie.")
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        print(
+            "note: no graphical session in this environment — 'Play' cannot open a desktop "
+            "player here; use 'Preview' (in-browser) instead."
+        )
     if not args.no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     uvicorn.run("app.server:app", host=args.host, port=port, log_level="warning", access_log=False)

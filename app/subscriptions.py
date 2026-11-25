@@ -147,6 +147,7 @@ def delete_sub(sub_id: int) -> bool:
             os.remove(sub["archive_path"])
         except OSError:
             pass
+    db.add_event(None, "info", f"subscription {sub_id} deleted ({sub.get('name') or sub.get('url')})")
     return True
 
 

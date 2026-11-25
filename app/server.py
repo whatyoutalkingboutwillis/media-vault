@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import mimetypes
 import os
 import re
 import shutil
@@ -12,7 +13,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import Body, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__, db, engine, security, subscriptions
@@ -394,21 +395,82 @@ def play_job(job_id: int) -> dict:
     return _reveal(job["output_path"], open_file=True)
 
 
+def _graphical_session() -> tuple[bool, str]:
+    """Can this process actually open a window?"""
+    if os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"):
+        return True, ""
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or ""
+    if runtime and os.path.exists(os.path.join(runtime, "wayland-0")):
+        return False, (
+            "the app was started outside your desktop session (no DISPLAY/WAYLAND_DISPLAY). "
+            "Launch Media Vault from your desktop (menu entry or a terminal in your session), "
+            "or use Preview to play it in the browser."
+        )
+    return False, (
+        "no desktop session is available to this process, so it cannot open a media player"
+    )
+
+
+def _launch(cmd: list[str]) -> tuple[bool, str]:
+    """Run an opener and report whether it actually accepted the file."""
+    try:
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+    except OSError as exc:
+        return False, str(exc)
+    try:
+        code = proc.wait(timeout=4)
+    except subprocess.TimeoutExpired:
+        return True, ""  # still running: the viewer is up
+    if code == 0:
+        return True, ""
+    detail = ((proc.stderr.read() if proc.stderr else "") or "").strip()
+    return False, detail[-400:].replace("\n", " ")
+
+
 def _reveal(path: str, open_file: bool = False) -> dict:
     if not os.path.exists(path):
         raise HTTPException(404, f"missing on disk: {path}")
     folder = path if os.path.isdir(path) else os.path.dirname(path) or "."
     target = path if open_file else folder
-    try:
-        subprocess.Popen(
-            ["xdg-open", target],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-    except OSError as exc:
-        raise HTTPException(500, f"could not open: {exc}") from exc
-    return {"ok": True, "folder": folder}
+
+    graphical, hint = _graphical_session()
+    if not graphical:
+        raise HTTPException(409, f"cannot open: {hint}")
+
+    attempts: list[str] = []
+    for name in (["xdg-open"], ["gio", "open"]):
+        exe = shutil.which(name[0])
+        if not exe:
+            continue
+        ok, detail = _launch([exe, *name[1:], target])
+        if ok:
+            return {"ok": True, "folder": folder}
+        attempts.append(f"{name[0]}: {detail or 'failed'}")
+    raise HTTPException(500, "could not open: " + (" | ".join(attempts) or "no opener available"))
+
+
+def _range_bounds(header: str, size: int) -> tuple[int, int, int]:
+    """Parse a Range header. Returns (start, end, status). Raises ValueError when unsatisfiable."""
+    if not header:
+        return 0, size - 1, 200
+    match = re.match(r"^bytes=(\d*)-(\d*)$", header.strip())
+    if not match:
+        raise ValueError("malformed range")
+    first, last = match.group(1), match.group(2)
+    if not first and not last:
+        raise ValueError("empty range")
+    if first:
+        start = int(first)
+        end = int(last) if last else size - 1
+    else:  # suffix form: bytes=-N (last N bytes)
+        start = max(0, size - int(last))
+        end = size - 1
+    if start >= size or start > end:
+        raise ValueError("unsatisfiable range")
+    return start, min(end, size - 1), 206
+
 
 
 # ------------------------------------------------------------------ inspect
@@ -465,6 +527,48 @@ def play_item(item_key: str) -> dict:
     if not item or not item.get("path"):
         raise HTTPException(404, "item not found")
     return _reveal(item["path"], open_file=True)
+
+
+@app.get("/api/media/{item_key}")
+def media(item_key: str, request: Request):
+    """Stream a library file to the browser with Range support (seeking works)."""
+    item = db.get_item(item_key)
+    if not item or not item.get("path") or not os.path.isfile(item["path"]):
+        raise HTTPException(404, "file not found")
+    path = item["path"]
+    size = os.path.getsize(path)
+    if size <= 0:
+        raise HTTPException(409, "file is empty")
+
+    try:
+        start, end, status = _range_bounds(request.headers.get("range", ""), size)
+    except ValueError as exc:
+        raise HTTPException(
+            416, "range not satisfiable", headers={"Content-Range": f"bytes */{size}"}
+        ) from exc
+
+    media_type = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    length = end - start + 1
+
+    def chunks():
+        with open(path, "rb") as handle:
+            handle.seek(start)
+            remaining = length
+            while remaining > 0:
+                block = handle.read(min(1 << 20, remaining))
+                if not block:
+                    break
+                remaining -= len(block)
+                yield block
+
+    headers = {
+        "Content-Length": str(length),
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-store",
+    }
+    if status == 206:
+        headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    return StreamingResponse(chunks(), status_code=status, media_type=media_type, headers=headers)
 
 
 @app.delete("/api/items/{item_key}")

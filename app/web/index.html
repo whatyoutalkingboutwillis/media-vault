@@ -304,6 +304,19 @@
   </div>
 </dialog>
 
+<dialog id="player">
+  <h3 id="player-title">Preview</h3>
+  <video id="player-video" controls playsinline
+         style="width:100%;max-height:68vh;background:#000;border-radius:8px;display:none"></video>
+  <audio id="player-audio" controls style="width:100%;display:none"></audio>
+  <div class="controls" style="margin-top:12px">
+    <button class="btn small" id="btn-player-external">Open in system player</button>
+    <span class="small" id="player-note"></span>
+    <div class="spacer"></div>
+    <button class="btn" id="btn-player-close">Close</button>
+  </div>
+</dialog>
+
 <div class="toasts" id="toasts"></div>
 <script src="/static/app.js"></script>
 </body>
