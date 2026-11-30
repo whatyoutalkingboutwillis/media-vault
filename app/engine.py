@@ -441,6 +441,21 @@ def download(
             with YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=True)
             if not info:
+                # yt-dlp returns None when it deliberately skips a video: most often the
+                # download archive already contains it. That is not a failure.
+                archived = any(
+                    "recorded in the archive" in line.lower() or "has already been" in line.lower()
+                    for line in logger.lines
+                )
+                if archived:
+                    rung_entry.update({"ok": True, "skipped": True})
+                    result.rungs.append(rung_entry)
+                    result.ok = False
+                    result.error_class = "skipped"
+                    result.error_message = "already in the subscription archive"
+                    result.hint = "Nothing to do — this video was downloaded before."
+                    result.client_used = label
+                    return result
                 raise RuntimeError("extractor returned no information")
             path = _resolve_output(info, download_dir)
             rung_entry.update({"ok": True, "seconds": round(time.time() - started, 1)})
@@ -566,6 +581,11 @@ def expand_playlist(url: str, settings: dict) -> list[dict]:
         ]
     out = []
     limit = max(1, int(settings.get("playlist_limit") or 50))
+    is_youtube = (
+        "youtube" in str(info.get("extractor") or "").lower()
+        or "youtube.com" in url
+        or "youtu.be" in url
+    )
     for index, entry in enumerate(info.get("entries") or [], start=1):
         if not entry:
             continue
@@ -573,7 +593,10 @@ def expand_playlist(url: str, settings: dict) -> list[dict]:
             break
         vid = entry.get("id")
         entry_url = entry.get("url") or entry.get("webpage_url")
-        if entry_url and not str(entry_url).startswith("http") and vid:
+        if vid and is_youtube:
+            # canonical watch URL: flat results sometimes carry the tab/channel URL instead
+            entry_url = f"https://www.youtube.com/watch?v={vid}"
+        elif entry_url and not str(entry_url).startswith("http") and vid:
             entry_url = f"https://www.youtube.com/watch?v={vid}"
         out.append(
             {

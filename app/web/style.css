@@ -155,7 +155,7 @@ nav.tabs .count { background: var(--panel-2); border-radius: 999px; padding: 1px
 .badge.retry_wait { color: #ffe6a8; border-color: #6b5420; background: #241f10; }
 .badge.done { color: #b8f5d4; border-color: #1f6b47; background: #10261c; }
 .badge.failed, .badge.needs_auth { color: #ffc4c9; border-color: #6b2430; background: #2a1218; }
-.badge.cancelled { color: var(--muted); }
+.badge.cancelled, .badge.skipped { color: var(--muted); }
 
 /* ---------------------------------------------------------------- library */
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }

@@ -108,7 +108,7 @@ function renderHeader() {
   chip.className = 'chip ' + (running ? 'good' : '');
 
   $('#count-queue').textContent = Object.entries(counts)
-    .filter(([k]) => !['done', 'cancelled', 'failed'].includes(k))
+    .filter(([k]) => !['done', 'cancelled', 'failed', 'skipped'].includes(k))
     .reduce((a, [, v]) => a + v, 0);
   $('#count-library').textContent = STATE.stats.library_count || 0;
   const subs = STATE.subscriptions || [];
@@ -338,7 +338,8 @@ function renderSubs() {
       `every ${Math.round(sub.interval_minutes / 60)}h`,
       `next ${until(sub.next_run_at)}`,
       `max ${sub.max_new}/run`,
-      sub.kind === 'audio' ? 'audio' : `${esc(sub.quality)}p`,
+      sub.backfill ? 'backfill' : 'new only',
+      sub.kind === 'audio' ? 'audio' : (String(sub.quality) === 'best' ? 'best' : `${esc(sub.quality)}p`),
     ];
     if (sub.active_jobs) bits.push(`<b>${sub.active_jobs} downloading</b>`);
     if (sub.done_jobs) bits.push(`${sub.done_jobs} downloaded`);
@@ -373,6 +374,7 @@ async function addSub() {
     max_duration: (Number($('#sub-max-duration').value) || 0) * 60,
     destination: $('#sub-destination').value.trim(),
     skip_live: $('#sub-skip-live').checked,
+    backfill: $('#sub-backfill').checked,
   };
   if (!payload.url) return toast('Paste a channel or playlist URL first', 'error');
   const btn = $('#btn-add-sub');

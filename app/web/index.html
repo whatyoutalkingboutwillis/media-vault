@@ -113,12 +113,14 @@
       </div>
       <div class="controls">
         <label class="toggle"><input type="checkbox" id="sub-skip-live" checked /> skip live streams</label>
+        <label class="toggle"><input type="checkbox" id="sub-backfill" checked /> backfill older uploads</label>
         <div class="spacer"></div>
         <button class="btn primary" id="btn-add-sub">Add subscription</button>
       </div>
       <p class="small" style="margin:10px 0 0">
+        A bare channel URL is expanded to its <code>/videos</code> and <code>/shorts</code> tabs —
+        the channel home page only shows a spotlight and would look almost empty.
         Each subscription keeps its own archive, so a video is only ever downloaded once.
-        Runs while the app is open; use the timer below to run when it isn't.
       </p>
     </fieldset>
 

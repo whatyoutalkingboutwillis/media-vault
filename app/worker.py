@@ -14,7 +14,7 @@ import traceback
 from . import db
 from . import engine
 
-TERMINAL = {"done", "failed", "cancelled"}
+TERMINAL = {"done", "failed", "cancelled", "skipped"}
 BACKOFF_BASE = 30
 BACKOFF_CAP = 900
 
@@ -263,6 +263,23 @@ class Runner:
                 error_hint="Cancelled.",
             )
             db.add_event(job_id, "info", "job cancelled")
+            return
+
+        if result.error_class == "skipped":
+            # nothing was downloaded because the archive already had it — not an error
+            db.update_job(
+                job_id,
+                status="skipped",
+                progress=100,
+                speed=None,
+                eta=0,
+                finished_at=time.time(),
+                error_class=None,
+                error_message=None,
+                error_hint=None,
+                client_used=result.client_used,
+            )
+            db.add_event(job_id, "info", "skipped: already in the subscription archive")
             return
 
         if result.ok and result.info:

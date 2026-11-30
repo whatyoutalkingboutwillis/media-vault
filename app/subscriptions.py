@@ -12,6 +12,7 @@ Headless entry point (what the systemd timer calls):
 from __future__ import annotations
 
 import os
+import re
 import stat
 import subprocess
 import time
@@ -20,7 +21,27 @@ from . import db, engine
 
 ARCHIVE_DIR = db.DATA_DIR / "archives"
 ACTIVE_STATUSES = ("queued", "running", "probing", "retry_wait")
-TERMINAL_STATUSES = ("done", "failed", "cancelled")
+TERMINAL_STATUSES = ("done", "failed", "cancelled", "skipped")
+
+# A bare channel URL only exposes a spotlight section (often 1-2 videos). The real catalogue
+# lives in the tabs. yt-dlp errors on missing tabs, which we tolerate per-tab.
+CHANNEL_TABS = ("/videos", "/shorts", "/streams", "/playlists", "/podcasts", "/releases")
+_CHANNEL_ROOT_RE = re.compile(
+    r"^https?://(?:www\.|m\.)?youtube\.com/(?:@[^/?#]+|channel/[^/?#]+|c/[^/?#]+|user/[^/?#]+)/?$",
+    re.I,
+)
+
+
+def channel_tabs(url: str) -> list[str]:
+    """Expand a bare channel URL into the tabs that actually list its uploads."""
+    clean = (url or "").strip().split("?")[0].split("#")[0].rstrip("/")
+    if not clean:
+        return []
+    if any(clean.lower().endswith(tab) for tab in CHANNEL_TABS):
+        return [url]
+    if _CHANNEL_ROOT_RE.match(clean):
+        return [clean + "/videos", clean + "/shorts"]
+    return [url]  # playlist, single video, anything else: as-is
 
 
 # ------------------------------------------------------------------ storage
@@ -69,13 +90,14 @@ def create_sub(
     kind: str = "video",
     quality: str = "1080",
     interval_minutes: int = 360,
-    scan_limit: int = 30,
+    scan_limit: int = 500,
     max_new: int = 10,
     min_duration: int = 0,
     max_duration: int = 0,
     skip_live: bool = True,
     destination: str = "",
     enabled: bool = True,
+    backfill: bool = True,
 ) -> int:
     if not str(url).startswith(("http://", "https://")):
         raise ValueError("subscription URL must be http(s)")
@@ -85,8 +107,8 @@ def create_sub(
     with conn:
         cur = conn.execute(
             "INSERT INTO subscriptions(name,url,kind,quality,interval_minutes,scan_limit,max_new,"
-            "min_duration,max_duration,skip_live,destination,enabled,created_at,next_run_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "min_duration,max_duration,skip_live,destination,enabled,created_at,next_run_at,backfill) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 name or url,
                 url,
@@ -102,6 +124,7 @@ def create_sub(
                 1 if enabled else 0,
                 now,
                 now + max(5, int(interval_minutes)) * 60,
+                1 if backfill else 0,
             ),
         )
     sub_id = int(cur.lastrowid)
@@ -116,7 +139,7 @@ def create_sub(
 def update_sub(sub_id: int, **fields) -> dict | None:
     allowed = {
         "name", "url", "kind", "quality", "interval_minutes", "scan_limit", "max_new",
-        "min_duration", "max_duration", "skip_live", "destination", "enabled",
+        "min_duration", "max_duration", "skip_live", "destination", "enabled", "backfill",
     }
     clean = {k: v for k, v in fields.items() if k in allowed}
     if not clean:
@@ -125,6 +148,8 @@ def update_sub(sub_id: int, **fields) -> dict | None:
         clean["enabled"] = 1 if clean["enabled"] else 0
     if "skip_live" in clean:
         clean["skip_live"] = 1 if clean["skip_live"] else 0
+    if "backfill" in clean:
+        clean["backfill"] = 1 if clean["backfill"] else 0
     if "interval_minutes" in clean and clean["interval_minutes"]:
         clean["interval_minutes"] = max(5, int(clean["interval_minutes"]))
     conn = db.connect()
@@ -192,15 +217,22 @@ def select_new(
     *,
     archived: set[str],
     library_ids: set[str],
-    known_urls: set[str],
+    active_urls: set[str],
+    attempted_urls: set[str],
     sub: dict,
+    backfill: bool | None = None,
 ) -> list[dict]:
-    """New = the contiguous run of unseen items at the top of a newest-first feed.
+    """Pick items that are not already downloaded/queued.
 
-    Stop at the first item we already know (archived, in the library, or already a job).
-    Skipping past known items would quietly walk down the back catalogue on every run.
-    Filtered items are stepped over but do not end the run.
+    backfill=True  → walk the whole window, skipping known items (fills the catalogue).
+    backfill=False → stop at the frontier (first downloaded or in-flight item).
+
+    Items that were already *tried* and failed are skipped without ending the walk —
+    one broken video at the top must not freeze the subscription forever. Filtered items
+    (too long, live) are stepped over too.
     """
+    if backfill is None:
+        backfill = bool(int(sub.get("backfill", 1)))
     picked: list[dict] = []
     limit = max(1, int(sub.get("max_new") or 10))
     for entry in entries:
@@ -210,23 +242,31 @@ def select_new(
         url = entry.get("url")
         if not url:
             continue
-        known = (bool(vid) and (vid in archived or vid in library_ids)) or url in known_urls
-        if known:
+        frontier = (bool(vid) and (vid in archived or vid in library_ids)) or url in active_urls
+        if frontier:
+            if backfill:
+                continue
             break
+        if url in attempted_urls:
+            continue
         if not passes_filters(entry, sub):
             continue
         picked.append(entry)
     return picked
 
 
-def _known_urls() -> set[str]:
-    """Every URL the queue has already seen — including failures, so a broken item
-    doesn't get re-enqueued on every run (use the queue's Retry button for that)."""
-    rows = db.connect().execute(
-        "SELECT url FROM jobs WHERE status IN "
-        "('queued','running','processing','retry_wait','failed','needs_auth','cancelled')"
-    ).fetchall()
-    return {r["url"] for r in rows}
+def _known_sets() -> tuple[set[str], set[str]]:
+    """(in-flight URLs, already-attempted URLs) — the two behave differently on a walk."""
+    rows = db.connect().execute("SELECT url, status FROM jobs").fetchall()
+    active = {
+        r["url"] for r in rows
+        if r["status"] in ("queued", "running", "processing", "retry_wait")
+    }
+    attempted = {
+        r["url"] for r in rows
+        if r["status"] in ("failed", "needs_auth", "cancelled")
+    }
+    return active, attempted
 
 
 def _library_ids() -> set[str]:
@@ -274,11 +314,12 @@ def run_subscription(
     timeout: float = 3600,
     keep_next_run: bool = True,
 ) -> dict:
-    """Expand the source, enqueue only what's new, optionally wait for the downloads."""
+    """Expand the source (all channel tabs), enqueue what's missing, optionally wait."""
     sub_id = sub["id"]
     archive_path = sub.get("archive_path") or _archive_path(sub_id)
     interval = max(5, int(sub.get("interval_minutes") or 360))
-    scan = max(1, int(sub.get("scan_limit") or 30))
+    scan = max(1, int(sub.get("scan_limit") or 500))
+    backfill = bool(int(sub.get("backfill", 1)))
 
     cfg = dict(settings)
     cfg["playlist_limit"] = scan
@@ -286,32 +327,55 @@ def run_subscription(
         cfg["download_dir"] = os.path.expanduser(sub["destination"])
 
     started = time.time()
-    try:
-        entries = engine.expand_playlist(sub["url"], cfg)
-    except Exception as exc:
+    archived = read_archive(archive_path)
+    library_ids = _library_ids()
+    active_urls, attempted_urls = _known_sets()
+
+    sources = channel_tabs(sub["url"])
+    scanned = 0
+    picked: list[dict] = []
+    failures: list[str] = []
+    for source in sources:
+        try:
+            entries = engine.expand_playlist(source, cfg)
+        except Exception as exc:  # a missing tab must not kill the whole subscription
+            failures.append(f"{source.rsplit('/', 1)[-1]}: {str(exc)[:120]}")
+            continue
+        scanned += len(entries)
+        picked.extend(
+            select_new(
+                entries,
+                archived=archived,
+                library_ids=library_ids,
+                active_urls=active_urls,
+                attempted_urls=attempted_urls,
+                sub=sub,
+                backfill=backfill,
+            )
+        )
+
+    if not scanned:
         from .classify import classify
 
-        cls = classify(str(exc))
-        # a transient failure should retry soon, not in `interval` minutes
+        detail = "; ".join(failures) or "no entries returned"
+        cls = classify(detail)
         retry_at = time.time() + (900 if cls.retryable else interval * 60)
         conn = db.connect()
         with conn:
             conn.execute(
                 "UPDATE subscriptions SET last_status='error', last_message=?, next_run_at=?, "
                 "last_new=0 WHERE id=?",
-                (f"{cls.error_class}: {str(exc)[:400]}", retry_at, sub_id),
+                (f"{cls.error_class}: {detail[:400]}", retry_at, sub_id),
             )
-        db.add_event(None, "error", f"subscription {sub_id} failed to expand: {str(exc)[:300]}")
-        return {"id": sub_id, "ok": False, "error": str(exc), "error_class": cls.error_class,
+        db.add_event(None, "error", f"subscription {sub_id} failed to expand: {detail[:300]}")
+        return {"id": sub_id, "ok": False, "error": detail, "error_class": cls.error_class,
                 "created": 0, "job_ids": []}
 
-    picked = select_new(
-        entries,
-        archived=read_archive(archive_path),
-        library_ids=_library_ids(),
-        known_urls=_known_urls(),
-        sub=sub,
-    )
+    # tabs are scanned separately; de-duplicate (a spotlight can repeat a video)
+    unique: dict[str, dict] = {}
+    for entry in picked:
+        unique.setdefault(entry.get("video_id") or entry["url"], entry)
+    picked = list(unique.values())[: max(1, int(sub.get("max_new") or 10))]
 
     job_ids: list[int] = []
     for entry in picked:
@@ -337,11 +401,23 @@ def run_subscription(
         "id": sub_id,
         "name": sub.get("name"),
         "ok": True,
-        "scanned": len(entries),
+        "sources": sources,
+        "scanned": scanned,
         "created": len(job_ids),
         "job_ids": job_ids,
+        "backfill": backfill,
+        "failed_tabs": failures,
         "seconds": round(time.time() - started, 1),
     }
+
+    # "800 scanned" + max_new lets the user see how much of the catalogue is left to pull.
+    if picked:
+        remaining = "backfilling" if backfill else "new only"
+        message = f"{len(job_ids)} new of {scanned} scanned ({remaining})"
+    else:
+        message = f"nothing new ({scanned} scanned, all known)"
+    if failures:
+        message += f"; skipped tabs: {len(failures)}"
 
     conn = db.connect()
     with conn:
@@ -350,7 +426,7 @@ def run_subscription(
             "WHERE id=?",
             (
                 "queued" if job_ids else "idle",
-                f"{len(job_ids)} new of {len(entries)} scanned" if entries else "no entries found",
+                message,
                 len(job_ids),
                 time.time() + interval * 60 if keep_next_run else time.time() + 60,
                 sub_id,

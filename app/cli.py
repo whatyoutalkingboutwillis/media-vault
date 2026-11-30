@@ -221,6 +221,7 @@ def cmd_subs_add(args: argparse.Namespace) -> int:
         max_duration=args.max_duration,
         skip_live=not args.allow_live,
         destination=args.destination,
+        backfill=not args.new_only,
     )
     sub = subscriptions.get_sub(sub_id)
     print(
@@ -378,11 +379,13 @@ def build_parser() -> argparse.ArgumentParser:
     subs_add.add_argument("--quality", default="1080")
     subs_add.add_argument("--every", type=int, default=360, help="minutes between runs")
     subs_add.add_argument("--max-new", type=int, default=10, help="max new downloads per run")
-    subs_add.add_argument("--scan", type=int, default=30, help="entries to scan per run")
+    subs_add.add_argument("--scan", type=int, default=500, help="entries to scan per run")
     subs_add.add_argument("--min-duration", type=int, default=0)
     subs_add.add_argument("--max-duration", type=int, default=0)
     subs_add.add_argument("--destination", default="")
     subs_add.add_argument("--allow-live", action="store_true")
+    subs_add.add_argument("--new-only", action="store_true",
+                          help="only new uploads; do not backfill the existing catalogue")
     subs_add.set_defaults(func=cmd_subs_add)
 
     subs_rm = subs_sub.add_parser("rm", help="delete a subscription")

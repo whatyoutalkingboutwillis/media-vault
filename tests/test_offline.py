@@ -25,6 +25,14 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(cls.error_class, "auth")
         self.assertFalse(cls.retryable)
 
+    def test_bot_wall_with_typographic_apostrophe_is_still_auth(self):
+        # YouTube's live message uses U+2019: "you’re"
+        cls = classify.classify(
+            "ERROR: [youtube] HWbn8c2iRME: Sign in to confirm you\u2019re not a bot."
+        )
+        self.assertEqual(cls.error_class, "auth")
+        self.assertFalse(cls.retryable)
+
     def test_429_is_rate_limited_and_retryable(self):
         cls = classify.classify("HTTP Error 429: Too Many Requests")
         self.assertEqual(cls.error_class, "rate_limited")
@@ -379,7 +387,8 @@ class SubscriptionTests(unittest.TestCase):
             conn.execute("DELETE FROM subscriptions")
 
     def _sub(self, **kwargs):
-        params = dict(url="https://y.test/channel", name="Test", max_new=2, interval_minutes=60)
+        params = dict(url="https://y.test/channel", name="Test", max_new=2,
+                      interval_minutes=60, backfill=False)
         params.update(kwargs)
         sub_id = self.subs.create_sub(**params)
         self._cleanup.append(sub_id)
@@ -411,7 +420,8 @@ class SubscriptionTests(unittest.TestCase):
             entries,
             archived={"a"},
             library_ids={"b"},
-            known_urls={"https://y.test/c"},
+            active_urls={"https://y.test/c"},
+            attempted_urls=set(),
             sub=sub,
         )
         # 'a' is archived → boundary; nothing below it counts as new
@@ -420,7 +430,8 @@ class SubscriptionTests(unittest.TestCase):
             entries,
             archived=set(),
             library_ids=set(),
-            known_urls={"https://y.test/c"},
+            active_urls={"https://y.test/c"},
+            attempted_urls=set(),
             sub=sub,
         )
         self.assertEqual([e["video_id"] for e in picked], ["a", "b"])
@@ -432,7 +443,8 @@ class SubscriptionTests(unittest.TestCase):
             {"video_id": "short", "url": "https://y.test/short", "duration": 120},
         ]
         picked = self.subs.select_new(
-            entries, archived=set(), library_ids=set(), known_urls=set(), sub=sub
+            entries, archived=set(), library_ids=set(), active_urls=set(),
+            attempted_urls=set(), sub=sub
         )
         self.assertEqual([e["video_id"] for e in picked], ["short"])
 
@@ -440,7 +452,8 @@ class SubscriptionTests(unittest.TestCase):
         sub = self._sub(max_new=2)
         entries = [{"video_id": str(i), "url": f"https://y.test/{i}"} for i in range(6)]
         picked = self.subs.select_new(
-            entries, archived=set(), library_ids=set(), known_urls=set(), sub=sub
+            entries, archived=set(), library_ids=set(), active_urls=set(),
+            attempted_urls=set(), sub=sub
         )
         self.assertEqual(len(picked), 2)
 
@@ -473,7 +486,8 @@ class SubscriptionTests(unittest.TestCase):
             {"video_id": "older", "url": "https://y.test/older"},
         ]
         picked = self.subs.select_new(
-            entries, archived={"old"}, library_ids=set(), known_urls=set(), sub=sub
+            entries, archived={"old"}, library_ids=set(), active_urls=set(),
+            attempted_urls=set(), sub=sub
         )
         self.assertEqual([e["video_id"] for e in picked], ["fresh"])
 
@@ -818,6 +832,217 @@ class PlaybackTests(unittest.TestCase):
             self.assertIn("desktop session", ctx.exception.detail)
         finally:
             os.unlink(handle.name)
+
+
+class ChannelTabTests(unittest.TestCase):
+    def test_flat_entries_get_canonical_watch_urls(self):
+        """Channel-tab URLs leaking into job rows made retries and logs useless."""
+        from unittest.mock import patch
+
+        fake = {
+            "_type": "playlist",
+            "title": "chan",
+            "extractor": "youtube:tab",
+            "entries": [
+                {"id": "abc123", "url": "https://www.youtube.com/@chan/videos"},
+                {"id": "def456"},
+            ],
+        }
+
+        class FakeYDL:
+            def __init__(self, opts):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def extract_info(self, url, download=False):
+                return fake
+
+        with patch("yt_dlp.YoutubeDL", FakeYDL):
+            entries = engine.expand_playlist(
+                "https://www.youtube.com/@chan/videos", dict(db.DEFAULTS, playlist_limit=10)
+            )
+        self.assertEqual(
+            [e["url"] for e in entries],
+            [
+                "https://www.youtube.com/watch?v=abc123",
+                "https://www.youtube.com/watch?v=def456",
+            ],
+        )
+
+    def test_bare_handle_expands_to_videos_and_shorts(self):
+        from app.subscriptions import channel_tabs
+
+        tabs = channel_tabs("https://www.youtube.com/@ConcreteCuttingMiami")
+        self.assertEqual(
+            tabs,
+            [
+                "https://www.youtube.com/@ConcreteCuttingMiami/videos",
+                "https://www.youtube.com/@ConcreteCuttingMiami/shorts",
+            ],
+        )
+
+    def test_channel_id_root_expands(self):
+        from app.subscriptions import channel_tabs
+
+        tabs = channel_tabs("https://www.youtube.com/channel/UC_kXeMx-kHlFKlnbNGwkd6w")
+        self.assertEqual(len(tabs), 2)
+        self.assertTrue(tabs[0].endswith("/videos"))
+        self.assertTrue(tabs[1].endswith("/shorts"))
+
+    def test_explicit_tab_is_left_alone(self):
+        from app.subscriptions import channel_tabs
+
+        for url in (
+            "https://www.youtube.com/@chan/videos",
+            "https://www.youtube.com/@chan/shorts",
+            "https://www.youtube.com/@chan/streams",
+        ):
+            self.assertEqual(channel_tabs(url), [url])
+
+    def test_playlist_and_video_urls_are_left_alone(self):
+        from app.subscriptions import channel_tabs
+
+        for url in (
+            "https://www.youtube.com/playlist?list=PL123",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://vimeo.com/channels/staffpicks",
+        ):
+            self.assertEqual(channel_tabs(url), [url])
+
+
+class BackfillTests(unittest.TestCase):
+    def setUp(self):
+        db.init_db()
+        self.subs = __import__("app.subscriptions", fromlist=["x"])
+        conn = db.connect()
+        with conn:
+            conn.execute("DELETE FROM subscriptions")
+
+    def tearDown(self):
+        conn = db.connect()
+        with conn:
+            conn.execute("DELETE FROM subscriptions")
+
+    def _sub(self, **kw):
+        params = dict(url="https://y.test/channel", name="T", max_new=10,
+                      interval_minutes=60, backfill=True)
+        params.update(kw)
+        sub_id = self.subs.create_sub(**params)
+        return self.subs.get_sub(sub_id)
+
+    def _entries(self, n=6):
+        return [{"video_id": f"v{i}", "url": f"https://y.test/{i}"} for i in range(n)]
+
+    def test_backfill_walks_past_downloaded_items(self):
+        sub = self._sub(max_new=2, backfill=True)
+        picked = self.subs.select_new(
+            self._entries(), archived={"v0", "v1"}, library_ids=set(),
+            active_urls=set(), attempted_urls=set(), sub=sub,
+        )
+        self.assertEqual([e["video_id"] for e in picked], ["v2", "v3"])
+
+    def test_new_only_stops_at_the_frontier(self):
+        sub = self._sub(max_new=2, backfill=False)
+        picked = self.subs.select_new(
+            self._entries(), archived={"v0"}, library_ids=set(),
+            active_urls=set(), attempted_urls=set(), sub=sub,
+        )
+        self.assertEqual(picked, [])
+
+    def test_in_flight_item_is_the_frontier_when_not_backfilling(self):
+        sub = self._sub(max_new=2, backfill=False)
+        picked = self.subs.select_new(
+            self._entries(), archived=set(), library_ids=set(),
+            active_urls={"https://y.test/0"}, attempted_urls=set(), sub=sub,
+        )
+        self.assertEqual(picked, [])
+
+    def test_failed_item_does_not_freeze_the_feed(self):
+        sub = self._sub(max_new=5, backfill=False)
+        picked = self.subs.select_new(
+            self._entries(3), archived=set(), library_ids=set(), active_urls=set(),
+            attempted_urls={"https://y.test/0"}, sub=sub,
+        )
+        self.assertEqual([e["video_id"] for e in picked], ["v1", "v2"])
+
+    def test_new_subscription_defaults_to_backfill(self):
+        sub = self._sub()
+        self.assertEqual(int(sub["backfill"]), 1)
+        self.assertGreaterEqual(int(sub["scan_limit"]), 500)
+
+    def test_run_covers_both_tabs_and_dedupes(self):
+        from unittest.mock import patch
+
+        sub = self._sub(url="https://www.youtube.com/@TestChannel", max_new=4, backfill=True)
+        videos = [{"video_id": f"v{i}", "url": f"https://y.test/v{i}"} for i in range(3)]
+        shorts = [{"video_id": f"s{i}", "url": f"https://y.test/s{i}"} for i in range(3)]
+        shorts.append({"video_id": "v0", "url": "https://y.test/v0"})  # duplicate across tabs
+
+        def fake_expand(url, cfg):
+            return shorts if url.endswith("/shorts") else videos
+
+        with patch.object(self.subs, "channel_tabs",
+                          return_value=["https://y.test/ch/videos", "https://y.test/ch/shorts"]), \
+             patch.object(self.subs.engine, "expand_playlist", side_effect=fake_expand):
+            result = self.subs.run_subscription(sub, db.load_settings())
+
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["scanned"], 7)
+        self.assertEqual(result["created"], 4)  # capped by max_new, duplicate removed
+        self.assertEqual(len(set(result["job_ids"])), 4)
+        self.assertIn("backfill", self.subs.get_sub(sub["id"])["last_message"])
+
+
+class ArchiveSkipTests(unittest.TestCase):
+    def setUp(self):
+        db.init_db()
+
+    def test_engine_reports_archive_skip_not_failure(self):
+        from unittest.mock import patch
+
+        class FakeYDL:
+            def __init__(self, opts):
+                self.opts = opts
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def extract_info(self, url, download=True):
+                self.opts["logger"].info("[download] abc has already been recorded in the archive")
+                return None
+
+        settings = dict(db.DEFAULTS, download_dir="/tmp/mvac-skip")
+        with patch("yt_dlp.YoutubeDL", FakeYDL):
+            result = engine.download(
+                job_id=None, url="https://www.youtube.com/watch?v=abc",
+                kind="video", quality="1080", settings=settings,
+            )
+        self.assertEqual(result.error_class, "skipped")
+        self.assertFalse(result.ok)
+
+    def test_worker_marks_skipped_jobs_as_skipped(self):
+        from unittest.mock import patch
+
+        from app.engine import EngineResult
+        from app.worker import Runner
+
+        job_id = db.create_job(url="https://skip.test/1", kind="video", quality="1080")
+        job = db.get_job(job_id)
+        runner = Runner()
+        with patch.object(engine, "download", return_value=EngineResult(
+                ok=False, error_class="skipped", client_used="default")):
+            runner._run_job(job, dict(db.DEFAULTS))
+        refreshed = db.get_job(job_id)
+        self.assertEqual(refreshed["status"], "skipped")
+        self.assertIsNone(refreshed["error_class"])
 
 
 if __name__ == "__main__":

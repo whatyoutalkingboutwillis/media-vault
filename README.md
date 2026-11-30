@@ -112,16 +112,20 @@ Or do all of it from the **Subscriptions** tab in the GUI.
 
 How "new" is decided — this is the part that matters:
 
-- The source is scanned flat (cheap, one request), newest first, up to *scan limit* entries.
-- The app walks down that feed and stops at the **first item it already knows** — archived,
-  in the library, or already a job. That gives true "new uploads" semantics. Skipping past known
-  items instead would quietly pull the whole back catalogue one run at a time.
-- Items that fail a filter (too long, live) are stepped over without ending the run.
-- Only *Max new per run* items are ever enqueued, so the first run on a big channel is bounded.
+- **A bare channel URL is expanded** to its `/videos` and `/shorts` tabs. The channel home page
+  only serves a spotlight (often 1–2 videos) — pointing a subscription at `@handle` is the most
+  common reason a channel "looks empty". Tabs that don't exist are skipped, not fatal.
+- The source is scanned flat (cheap, one request per tab), up to *scan limit* entries (default 500).
+- **Backfill (default on)** walks the whole scanned window and skips what you already have, so
+  repeated runs fill an existing catalogue. With *new only*, the walk stops at the frontier
+  (first downloaded or in-flight item) and the subscription only ever fetches future uploads.
+- An item that was already **tried and failed** is skipped without ending the walk — one broken
+  video can't freeze the subscription.
+- Only *Max new per run* items are ever enqueued, so a big channel is pulled in bounded batches.
 - Per-subscription `download_archive` file (`~/.local/share/youtube-downloader/archives/sub-N.archive`)
   is written by yt-dlp on success — re-runs are cheap and idempotent even across crashes.
-- Failed items stay "known" so a broken video doesn't get re-enqueued every 30 minutes; use the
-  queue's Retry button for those.
+- If yt-dlp skips a video because the archive already has it, the job is marked **skipped**, not
+  failed (it is not an error).
 - Runs while the GUI is open (a scheduler thread honours each interval). The **systemd user timer**
   covers the rest — it calls the same headless entry point (`python -m app.subscriptions run-due`),
   so it works with the app closed and survives reboots (`Persistent=true`).

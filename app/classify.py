@@ -112,8 +112,18 @@ class Classification:
         }
 
 
+_TRANSLATE = str.maketrans(
+    {"\u2019": "'", "\u2018": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-", "\u00a0": " "}
+)
+
+
+def normalise(text: str | None) -> str:
+    """YouTube emits typographic quotes ("you’re not a bot"); patterns must still match."""
+    return (text or "").translate(_TRANSLATE)
+
+
 def classify(message: str | None) -> Classification:
-    text = (message or "").strip()
+    text = normalise(message).strip()
     error_class = "unknown"
     for name, pattern in _PATTERNS:
         if pattern.search(text):

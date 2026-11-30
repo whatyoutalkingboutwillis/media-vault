@@ -129,8 +129,9 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     kind             TEXT NOT NULL DEFAULT 'video',
     quality          TEXT NOT NULL DEFAULT '1080',
     interval_minutes INTEGER NOT NULL DEFAULT 360,
-    scan_limit       INTEGER NOT NULL DEFAULT 30,
+    scan_limit       INTEGER NOT NULL DEFAULT 500,
     max_new          INTEGER NOT NULL DEFAULT 10,
+    backfill         INTEGER NOT NULL DEFAULT 1,
     min_duration     INTEGER NOT NULL DEFAULT 0,
     max_duration     INTEGER NOT NULL DEFAULT 0,
     skip_live        INTEGER NOT NULL DEFAULT 1,
@@ -189,6 +190,7 @@ _OPTIONAL_COLUMNS = {
         "runner_pid": "INTEGER",
     },
     "items": {"thumbnail": "TEXT", "format_id": "TEXT"},
+    "subscriptions": {"backfill": "INTEGER NOT NULL DEFAULT 1"},
 }
 
 

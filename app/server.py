@@ -598,13 +598,14 @@ def create_subscription(payload: dict = Body(...)) -> dict:
             kind=str(payload.get("kind") or "video"),
             quality=str(payload.get("quality") or "1080"),
             interval_minutes=int(payload.get("interval_minutes") or 360),
-            scan_limit=int(payload.get("scan_limit") or 30),
+            scan_limit=int(payload.get("scan_limit") or 500),
             max_new=int(payload.get("max_new") or 10),
             max_duration=int(payload.get("max_duration") or 0),
             min_duration=int(payload.get("min_duration") or 0),
             skip_live=bool(payload.get("skip_live", True)),
             destination=str(payload.get("destination") or ""),
             enabled=bool(payload.get("enabled", True)),
+            backfill=bool(payload.get("backfill", True)),
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
