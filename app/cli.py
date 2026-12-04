@@ -401,6 +401,19 @@ def cmd_remove_service(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_prune(args: argparse.Namespace) -> int:
+    from . import maintenance
+
+    db.init_db()
+    settings = db.load_settings()
+    result = maintenance.prune_incomplete(str(settings.get("download_dir") or ""), args.days)
+    print(
+        f"removed {result['removed']} partial file(s), freed "
+        f"{result['freed'] / 1048576:.0f} MiB from {result['dir']}"
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="media-vault", description="Media Vault downloader CLI")
     parser.add_argument("--version", action="store_true")
@@ -498,6 +511,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     unservice = sub.add_parser("remove-service", help="remove the systemd user service")
     unservice.set_defaults(func=cmd_remove_service)
+
+    prune = sub.add_parser("prune", help="delete abandoned partial downloads")
+    prune.add_argument("--days", type=float, default=7.0, help="keep partials newer than this")
+    prune.set_defaults(func=cmd_prune)
 
     return parser
 

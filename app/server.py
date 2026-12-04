@@ -16,7 +16,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, db, engine, security, subscriptions
+from . import __version__, db, engine, maintenance, security, subscriptions
 from .worker import RUNNER
 
 WEB_DIR = Path(__file__).parent / "web"
@@ -97,12 +97,29 @@ async def lifespan(_app: FastAPI):
     RUNNER.start()
     _sched_stop.clear()
     threading.Thread(target=_subscription_loop, name="subscription-scheduler", daemon=True).start()
+    threading.Thread(target=_startup_prune, name="startup-prune", daemon=True).start()
     db.add_event(None, "info", f"app started (v{__version__}, engine {engine.engine_version()})")
     try:
         yield
     finally:
         _sched_stop.set()
         RUNNER.stop()
+
+
+def _startup_prune() -> None:
+    """Abandoned partial downloads are pure waste after a week."""
+    try:
+        settings = db.load_settings()
+        result = maintenance.prune_incomplete(str(settings.get("download_dir") or ""), maintenance.DEFAULT_RETENTION_DAYS)
+        if result["removed"]:
+            db.add_event(
+                None,
+                "info",
+                f"pruned {result['removed']} stale partial file(s), freed "
+                f"{result['freed'] / 1048576:.0f} MiB",
+            )
+    except Exception:
+        pass
 
 
 app.router.lifespan_context = lifespan
@@ -141,6 +158,19 @@ def state() -> JSONResponse:
         "now": time.time(),
     }
     return JSONResponse(payload)
+
+
+@app.post("/api/maintenance/prune")
+def prune(payload: dict = Body(default={})) -> dict:
+    settings = db.load_settings()
+    days = payload.get("days", maintenance.DEFAULT_RETENTION_DAYS)
+    result = maintenance.prune_incomplete(str(settings.get("download_dir") or ""), float(days))
+    db.add_event(
+        None,
+        "info",
+        f"pruned {result['removed']} partial file(s), freed {result['freed'] / 1048576:.0f} MiB",
+    )
+    return {"ok": True, **result}
 
 
 @app.get("/api/health")

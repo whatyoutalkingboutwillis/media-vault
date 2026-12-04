@@ -1045,5 +1045,31 @@ class ArchiveSkipTests(unittest.TestCase):
         self.assertIsNone(refreshed["error_class"])
 
 
+class MaintenanceTests(unittest.TestCase):
+    def test_prune_removes_only_old_partials(self):
+        import pathlib
+        import tempfile
+        import time as _time
+
+        from app import maintenance
+
+        root = pathlib.Path(tempfile.mkdtemp())
+        inc = root / ".incomplete" / "chan"
+        inc.mkdir(parents=True)
+        old = inc / "old.part"
+        old.write_bytes(b"x" * 100)
+        new = inc / "new.part"
+        new.write_bytes(b"y" * 50)
+        stamp = _time.time() - 10 * 86400
+        os.utime(old, (stamp, stamp))
+
+        result = maintenance.prune_incomplete(root, older_than_days=7)
+        self.assertEqual(result["removed"], 1)
+        self.assertEqual(result["freed"], 100)
+        self.assertFalse(old.exists())
+        self.assertTrue(new.exists())
+        self.assertEqual(maintenance.incomplete_size(root), 50)
+
+
 if __name__ == "__main__":
     unittest.main()
