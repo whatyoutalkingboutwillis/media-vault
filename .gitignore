@@ -16,3 +16,6 @@ docs/*.tmp
 # Credentials: cookies are live session tokens
 cookies.txt
 *.cookies
+
+# Browser extension config holds the local API token
+extension/config.js

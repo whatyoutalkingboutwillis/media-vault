@@ -187,6 +187,26 @@ jobs as **needs auth** instead of retrying forever. In order of preference:
 3. **Wait it out** — these blocks are often temporary (hours), or change egress (VPN/proxy you
    are entitled to use).
 
+## Browser button (Chrome extension)
+
+`extension/` is a Manifest V3 extension that puts **Download** and **Subscribe** on the YouTube
+watch page, so you can queue the video you are already looking at.
+
+```bash
+./.venv/bin/python -m app.cli extension     # writes extension/config.js (token, mode 0600)
+```
+
+Then in Chrome: `chrome://extensions` → enable **Developer mode** → **Load unpacked** →
+select the `extension` folder. Open any YouTube video and the controls appear next to Like/Share
+(a floating button is used for Shorts, or if the page layout changes).
+
+- **Download ▾** — best, 4K, 1440p, 1080p, 720p, 480p, or audio as MP3 / M4A / FLAC.
+- **Subscribe** — follows the channel in Media Vault (no backfill; existing videos are untouched).
+- A dot shows whether the local service is reachable; the toolbar icon opens settings.
+
+The token is required because Media Vault listens on `127.0.0.1`; `extension/config.js` holds it
+and is **gitignored**, so a copied repo never carries a credential. All requests go through the
+extension's service worker, which is not subject to the page's CORS or mixed-content rules.
 
 ## How it's built
 

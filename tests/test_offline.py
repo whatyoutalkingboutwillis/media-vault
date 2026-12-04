@@ -5,7 +5,9 @@ Run:  ./.venv/bin/python -m unittest discover -s tests -v
 
 from __future__ import annotations
 
+import json
 import os
+import pathlib
 import tempfile
 import unittest
 
@@ -1124,6 +1126,40 @@ class CookieOptionTests(unittest.TestCase):
         from app import engine
 
         self.assertEqual(engine._cookie_opts({"cookie_mode": "off", "cookie_profile": "/x"}), {})
+
+
+class ExtensionTests(unittest.TestCase):
+    """The Chrome extension is a shipping artifact; keep it loadable."""
+
+    root = pathlib.Path(__file__).resolve().parent.parent / "extension"
+
+    def test_manifest_is_a_valid_mv3_extension(self):
+        manifest = json.loads((self.root / "manifest.json").read_text())
+        self.assertEqual(manifest["manifest_version"], 3)
+        self.assertIn("storage", manifest["permissions"])
+        self.assertIn("http://127.0.0.1:8765/*", manifest["host_permissions"])
+        self.assertEqual(manifest["background"]["type"], "module")
+        matches = manifest["content_scripts"][0]["matches"]
+        self.assertTrue(any("youtube.com" in m for m in matches))
+
+    def test_every_file_the_manifest_references_exists(self):
+        manifest = json.loads((self.root / "manifest.json").read_text())
+        for name in [
+            manifest["background"]["service_worker"],
+            manifest["options_page"],
+            *manifest["content_scripts"][0]["js"],
+            *manifest["content_scripts"][0]["css"],
+        ]:
+            self.assertTrue((self.root / name).is_file(), f"missing {name}")
+
+    def test_config_holding_the_token_is_gitignored(self):
+        ignore = (self.root.parent / ".gitignore").read_text()
+        self.assertIn("extension/config.js", ignore)
+
+    def test_buttons_cover_video_and_audio_formats(self):
+        source = (self.root / "content.js").read_text()
+        for needle in ("'2160'", "'1080'", "'720'", "'mp3'", "'m4a'", "'flac'", "Subscribe"):
+            self.assertIn(needle, source)
 
 
 if __name__ == "__main__":
