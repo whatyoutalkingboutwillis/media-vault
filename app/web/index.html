@@ -187,6 +187,16 @@
             <option>firefox</option><option>chrome</option><option>chromium</option>
             <option>brave</option><option>edge</option><option>opera</option><option>vivaldi</option>
           </select>
+          <span class="hint">Leave the profile below empty to use the browser's default profile.</span>
+        </div>
+        <div class="field" id="wrap-cookie_profile">
+          <label for="s-cookie_profile">Profile path (optional)</label>
+          <input type="text" id="s-cookie_profile" class="mono"
+                 placeholder="$HOME/.config/google-chrome-beta/Profile 2" />
+          <span class="hint">
+            For Chrome Beta / Dev / Canary, point at the profile that's signed in to YouTube —
+            e.g. <code>~/.config/google-chrome-beta/Profile 2</code>. Read locally; never logged or committed.
+          </span>
         </div>
         <div class="field" id="wrap-cookie_file" style="display:none">
           <label for="s-cookie_file">cookies.txt path</label>

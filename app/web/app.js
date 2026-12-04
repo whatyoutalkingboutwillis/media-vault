@@ -83,7 +83,7 @@ let libraryQuery = '';
 const BOOL_KEYS = ['remote_components', 'impersonate_fallback', 'embed_thumbnail', 'embed_metadata', 'sponsorblock', 'playlist', 'restrict_filenames', 'archive', 'verbose_logging', 'notify_on_done', 'subscriptions_enabled'];
 const NUM_KEYS = ['max_parallel_jobs', 'fragments', 'sleep_requests', 'max_attempts', 'playlist_limit'];
 const STR_KEYS = ['download_dir', 'output_template', 'video_quality', 'audio_format', 'audio_quality', 'ratelimit', 'cookie_mode',
-  'cookie_browser', 'cookie_file', 'impersonate', 'js_runtime', 'client_ladder', 'proxy', 'engine_channel'];
+  'cookie_browser', 'cookie_profile', 'cookie_file', 'impersonate', 'js_runtime', 'client_ladder', 'proxy', 'engine_channel'];
 const ALL_KEYS = [...BOOL_KEYS, ...NUM_KEYS, ...STR_KEYS];
 
 // --------------------------------------------------------------- rendering
@@ -272,6 +272,7 @@ function fillSettings() {
 function syncCookieFields() {
   const mode = $('#s-cookie_mode').value;
   $('#wrap-cookie_browser').style.display = mode === 'browser' ? '' : 'none';
+  $('#wrap-cookie_profile').style.display = mode === 'browser' ? '' : 'none';
   $('#wrap-cookie_file').style.display = mode === 'file' ? '' : 'none';
 }
 

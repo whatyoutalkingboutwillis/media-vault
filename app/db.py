@@ -29,6 +29,7 @@ DEFAULTS: dict[str, object] = {
     "max_attempts": 4,
     "cookie_mode": "off",
     "cookie_browser": "firefox",
+    "cookie_profile": "",
     "cookie_file": "",
     "impersonate": "",
     "js_runtime": "auto",

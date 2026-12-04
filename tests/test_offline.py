@@ -1101,5 +1101,30 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(item["title"], "A video")
 
 
+class CookieOptionTests(unittest.TestCase):
+    def test_browser_profile_path_is_passed_to_the_engine(self):
+        from app import engine
+
+        opts = engine._cookie_opts(
+            {
+                "cookie_mode": "browser",
+                "cookie_browser": "chrome",
+                "cookie_profile": "~/.config/google-chrome-beta/Profile 2",
+            }
+        )
+        self.assertEqual(
+            opts["cookiesfrombrowser"],
+            ("chrome", os.path.expanduser("~/.config/google-chrome-beta/Profile 2"), None, None),
+        )
+
+        plain = engine._cookie_opts({"cookie_mode": "browser", "cookie_browser": "firefox", "cookie_profile": ""})
+        self.assertEqual(plain["cookiesfrombrowser"], ("firefox", None, None, None))
+
+    def test_cookie_mode_off_yields_no_cookie_options(self):
+        from app import engine
+
+        self.assertEqual(engine._cookie_opts({"cookie_mode": "off", "cookie_profile": "/x"}), {})
+
+
 if __name__ == "__main__":
     unittest.main()

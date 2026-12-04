@@ -152,8 +152,13 @@ def format_selector(kind: str, quality: str) -> str:
 def _cookie_opts(settings: dict) -> dict:
     mode = settings.get("cookie_mode", "off")
     if mode == "browser":
-        browser = settings.get("cookie_browser") or "firefox"
-        return {"cookiesfrombrowser": (browser, None, None, None)}
+        browser = str(settings.get("cookie_browser") or "firefox")
+        profile = str(settings.get("cookie_profile") or "").strip() or None
+        if profile:
+            # An absolute path selects a specific profile — needed for Chrome Beta/Dev/Canary,
+            # which live outside the stable browser dir yt-dlp knows about.
+            profile = os.path.expanduser(profile)
+        return {"cookiesfrombrowser": (browser, profile, None, None)}
     if mode == "file":
         path = os.path.expanduser(str(settings.get("cookie_file") or ""))
         if path and os.path.isfile(path):
