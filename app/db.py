@@ -463,6 +463,14 @@ def get_item(item_key: str) -> dict | None:
     return row_to_dict(row)
 
 
+def update_item_path(item_key: str, path: str, filesize: int | None) -> None:
+    conn = connect()
+    with conn:
+        conn.execute(
+            "UPDATE items SET path=?, filesize=? WHERE item_key=?", (path, filesize, item_key)
+        )
+
+
 def delete_item(item_key: str, remove_file: bool = False) -> dict | None:
     conn = connect()
     row = conn.execute("SELECT * FROM items WHERE item_key=?", (item_key,)).fetchone()

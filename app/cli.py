@@ -414,6 +414,20 @@ def cmd_prune(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_adopt(args: argparse.Namespace) -> int:
+    from . import maintenance
+
+    db.init_db()
+    settings = db.load_settings()
+    result = maintenance.adopt_orphans(str(settings.get("download_dir") or ""), dry_run=args.dry_run)
+    print(
+        f"{'would adopt' if args.dry_run else 'adopted'} {result['adopted']} file(s); "
+        f"removed {result['removed_temp']} temp duplicate(s), "
+        f"freed {result['freed'] / 1048576:.0f} MiB"
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="media-vault", description="Media Vault downloader CLI")
     parser.add_argument("--version", action="store_true")
@@ -515,6 +529,10 @@ def build_parser() -> argparse.ArgumentParser:
     prune = sub.add_parser("prune", help="delete abandoned partial downloads")
     prune.add_argument("--days", type=float, default=7.0, help="keep partials newer than this")
     prune.set_defaults(func=cmd_prune)
+
+    adopt = sub.add_parser("adopt", help="register media files on disk that are missing from the library")
+    adopt.add_argument("--dry-run", action="store_true")
+    adopt.set_defaults(func=cmd_adopt)
 
     return parser
 

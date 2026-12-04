@@ -1071,5 +1071,35 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(maintenance.incomplete_size(root), 50)
 
 
+    def test_adopt_registers_orphans_and_removes_temp_duplicates(self):
+        import pathlib
+        import tempfile
+
+        from app import db as db2
+        from app import maintenance
+
+        root = pathlib.Path(tempfile.mkdtemp()) / "Chan"
+        root.mkdir(parents=True)
+        final = root / "A video [abcdefghijk].mkv"
+        final.write_bytes(b"x" * 200)
+        temp = root / "A video [abcdefghijk].temp.mkv"
+        temp.write_bytes(b"x" * 100)
+        (root / "no-id-file.mkv").write_bytes(b"x" * 50)
+
+        dry = maintenance.adopt_orphans(root, dry_run=True)
+        self.assertEqual(dry["adopted"], 1)
+        self.assertEqual(dry["removed_temp"], 1)
+        self.assertIsNone(db2.get_item("abcdefghijk:video"), "dry run must not write")
+
+        result = maintenance.adopt_orphans(root)
+        self.assertEqual(result["adopted"], 1)
+        self.assertFalse(temp.exists(), "temp duplicate should be removed")
+        item = db2.get_item("abcdefghijk:video")
+        self.assertIsNotNone(item)
+        assert item is not None  # narrows for type checkers
+        self.assertEqual(item["filesize"], 200)
+        self.assertEqual(item["title"], "A video")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -173,6 +173,22 @@ def prune(payload: dict = Body(default={})) -> dict:
     return {"ok": True, **result}
 
 
+@app.post("/api/maintenance/adopt")
+def adopt(payload: dict = Body(default={})) -> dict:
+    """Register files on disk that the library doesn't know about (playlist/leftover downloads)."""
+    settings = db.load_settings()
+    result = maintenance.adopt_orphans(
+        str(settings.get("download_dir") or ""), dry_run=bool(payload.get("dry_run"))
+    )
+    db.add_event(
+        None,
+        "info",
+        f"adopted {result['adopted']} file(s) from disk; freed "
+        f"{result['freed'] / 1048576:.0f} MiB of temp duplicates",
+    )
+    return {"ok": True, **result}
+
+
 @app.get("/api/health")
 def health() -> dict:
     return _health_payload()
