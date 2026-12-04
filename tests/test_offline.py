@@ -835,6 +835,58 @@ class PlaybackTests(unittest.TestCase):
         finally:
             os.unlink(handle.name)
 
+    def test_play_uses_mpv_not_the_mime_default(self):
+        """xdg-open returns 0 even when nothing opens — play must go straight to mpv."""
+        import os
+        import tempfile
+        from unittest.mock import patch
+
+        from app import server
+
+        calls: list[list[str]] = []
+
+        def fake_launch(cmd, grace=4.0):
+            calls.append(cmd)
+            return True, ""
+
+        handle = tempfile.NamedTemporaryFile(suffix=".mkv", delete=False)
+        handle.close()
+        try:
+            with patch.dict(os.environ, {"DISPLAY": ":0"}, clear=False):
+                with patch.object(server.shutil, "which", lambda name: "/usr/bin/mpv" if name == "mpv" else None):
+                    with patch.object(server, "_launch", fake_launch):
+                        result = server._play_file(handle.name)
+            self.assertEqual(result["player"], "mpv")
+            self.assertIn("--", calls[0])  # end-of-options guard before the path
+            self.assertIn(handle.name, calls[0])
+        finally:
+            os.unlink(handle.name)
+
+    def test_play_falls_back_when_mpv_is_missing(self):
+        import os
+        import tempfile
+        from unittest.mock import patch
+
+        from app import server
+
+        calls: list[list[str]] = []
+
+        def fake_launch(cmd, grace=4.0):
+            calls.append(cmd)
+            return True, ""
+
+        handle = tempfile.NamedTemporaryFile(suffix=".mp3", delete=False)
+        handle.close()
+        try:
+            with patch.dict(os.environ, {"DISPLAY": ":0"}, clear=False):
+                with patch.object(server.shutil, "which", lambda name: None if name == "mpv" else f"/usr/bin/{name}"):
+                    with patch.object(server, "_launch", fake_launch):
+                        result = server._play_file(handle.name)
+            self.assertEqual(result["player"], "xdg-open")
+            self.assertEqual(calls[0][0], "/usr/bin/xdg-open")
+        finally:
+            os.unlink(handle.name)
+
 
 class ChannelTabTests(unittest.TestCase):
     def test_flat_entries_get_canonical_watch_urls(self):

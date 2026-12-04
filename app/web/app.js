@@ -239,7 +239,7 @@ function renderLibrary() {
       </div>
       <div class="row">
         <button class="btn small" data-action="play-item" data-id="${esc(it.item_key)}">Play</button>
-        <button class="btn small" data-action="preview-item" data-key="${esc(it.item_key)}" data-kind="${esc(it.kind)}" data-title="${esc(it.title || '')}">Preview</button>
+        <button class="btn small" data-action="preview-item" data-key="${esc(it.item_key)}" data-kind="${esc(it.kind)}" data-title="${esc(it.title || '')}" data-ext="${esc(it.ext || '')}">Preview</button>
         <button class="btn small" data-action="open-item" data-id="${esc(it.item_key)}">Folder</button>
         <button class="btn small danger" data-action="forget-item" data-id="${esc(it.item_key)}" data-path="${esc(it.path)}" title="Remove from library (file stays on disk)">×</button>
       </div>
@@ -574,7 +574,7 @@ async function showJobLog(id) {
 
 let playerContext = null;
 
-function openPreview(key, kind, title, jobId) {
+function openPreview(key, kind, title, jobId, ext) {
   if (!key) return toast('No library file for this job', 'error');
   playerContext = { key, kind: kind || 'video', jobId: jobId || null };
   const video = $('#player-video');
@@ -594,19 +594,30 @@ function openPreview(key, kind, title, jobId) {
 
   $('#player-title').textContent = title || 'Preview';
   $('#player-note').textContent = 'streaming from your library';
-  if (playerContext.kind === 'audio') {
+
+  // Browsers cannot demux Matroska/AVI — trying just yields a black box stuck at 0:00.
+  const mediaExt = String(ext || '').toLowerCase();
+  const browserCannotPlay = ['mkv', 'avi', 'mov', 'flv', 'wmv'].includes(mediaExt);
+  if (kind === 'audio') {
     audio.src = src;
     audio.style.display = '';
     audio.play().catch(() => {});
+  } else if (browserCannotPlay) {
+    $('#player-note').textContent =
+      `${mediaExt.toUpperCase()} does not play in browsers — use “Open in system player”.`;
   } else {
     video.src = src;
     video.style.display = '';
     video.play().catch(() => {});
   }
-  $('#player').showModal();
+
+  const dialog = $('#player');
+  if (dialog.open) dialog.close(); // showModal() throws if it is already open
+  dialog.showModal();
 }
 
-function closePreview() {
+/** Tear the media down. Bound to the dialog's `close` event, never to the button. */
+function resetPlayer() {
   const video = $('#player-video');
   const audio = $('#player-audio');
   video.pause();
@@ -616,6 +627,12 @@ function closePreview() {
   video.load?.();
   audio.load?.();
   playerContext = null;
+}
+
+function closePlayer() {
+  const dialog = $('#player');
+  if (dialog.open) dialog.close();
+  else resetPlayer();
 }
 
 async function openInSystemPlayer() {
@@ -769,8 +786,12 @@ document.addEventListener('DOMContentLoaded', () => {
   $('#panel-settings').addEventListener('change', () => { settingsDirty = true; });
 
   $('#dialog-close').addEventListener('click', () => $('#dialog').close());
-  $('#btn-player-close').addEventListener('click', closePreview);
-  $('#player').addEventListener('close', closePreview);
+  $('#btn-player-close').addEventListener('click', closePlayer);
+  $('#player').addEventListener('close', resetPlayer);
+  $('#player').addEventListener('cancel', () => closePlayer());
+  $('#player').addEventListener('click', (e) => {
+    if (e.target === e.currentTarget) closePlayer(); // click the backdrop to dismiss
+  });
   $('#btn-player-external').addEventListener('click', openInSystemPlayer);
 
   document.body.addEventListener('click', async (e) => {
@@ -779,7 +800,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const { action, id } = btn.dataset;
     if (['preview', 'preview-item'].includes(action)) {
       return openPreview(btn.dataset.key, btn.dataset.kind, btn.dataset.title,
-        btn.dataset.job ? Number(btn.dataset.job) : null);
+        btn.dataset.job ? Number(btn.dataset.job) : null, btn.dataset.ext);
     }
     if (['cancel', 'retry', 'open', 'play', 'delete', 'log'].includes(action)) return jobAction(action, Number(id));
     if (['sub-run', 'sub-toggle', 'sub-delete'].includes(action)) return subAction(action, Number(id));

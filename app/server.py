@@ -58,6 +58,10 @@ async def guard(request, call_next):
     for key, value in security.security_headers().items():
         response.headers.setdefault(key, value)
 
+    # Never let a stale bundle hide a fix: the UI is served from disk and changes often.
+    if request.url.path.startswith("/static/"):
+        response.headers["cache-control"] = "no-cache, must-revalidate"
+
     if response.status_code < 400 and security.CFG.enabled and request.query_params.get("token"):
         response.set_cookie(
             security.COOKIE_NAME,
@@ -438,7 +442,7 @@ def play_job(job_id: int) -> dict:
     job = db.get_job(job_id)
     if not job or not job.get("output_path"):
         raise HTTPException(409, "job has no output file")
-    return _reveal(job["output_path"], open_file=True)
+    return _play_file(job["output_path"])
 
 
 def _graphical_session() -> tuple[bool, str]:
@@ -457,22 +461,80 @@ def _graphical_session() -> tuple[bool, str]:
     )
 
 
-def _launch(cmd: list[str]) -> tuple[bool, str]:
-    """Run an opener and report whether it actually accepted the file."""
+PLAYABLE_EXTS = {
+    ".mkv", ".mp4", ".webm", ".mov", ".avi", ".m4v",
+    ".mp3", ".m4a", ".opus", ".wav", ".flac", ".ogg",
+}
+
+
+def _launch(cmd: list[str], grace: float = 4.0) -> tuple[bool, str]:
+    """Run an opener and report whether it actually accepted the file.
+
+    Output goes to temp files, not pipes: a long-running player would otherwise block once the
+    pipe buffer filled. Processes that outlive `grace` are reaped by a thread so they cannot
+    linger as zombies under the service.
+    """
+    import tempfile
+
+    out = tempfile.TemporaryFile()
+    err = tempfile.TemporaryFile()
     try:
-        proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-        )
+        proc = subprocess.Popen(cmd, stdout=out, stderr=err, start_new_session=True)
     except OSError as exc:
+        out.close()
+        err.close()
         return False, str(exc)
     try:
-        code = proc.wait(timeout=4)
+        code = proc.wait(timeout=grace)
     except subprocess.TimeoutExpired:
-        return True, ""  # still running: the viewer is up
+        threading.Thread(target=proc.wait, daemon=True).start()
+        # the files stay open for the life of the player; detach our handles
+        return True, ""
+    detail = ""
+    if code != 0:
+        err.seek(0)
+        detail = err.read().decode("utf-8", "replace").strip()
+    out.close()
+    err.close()
     if code == 0:
         return True, ""
-    detail = ((proc.stderr.read() if proc.stderr else "") or "").strip()
     return False, detail[-400:].replace("\n", " ")
+
+
+def _play_file(path: str) -> dict:
+    """Open a media file with a real player.
+
+    `xdg-open` returns 0 whether or not anything appears (wrong MIME handler, no handler,
+    or a file manager that silently ignores it), so playing goes straight to mpv when it is
+    installed and only falls back to the desktop opener otherwise.
+    """
+    if not os.path.exists(path):
+        raise HTTPException(404, f"missing on disk: {path}")
+
+    graphical, hint = _graphical_session()
+    if not graphical:
+        raise HTTPException(409, f"cannot open: {hint}")
+
+    ext = os.path.splitext(path)[1].lower()
+    mpv = shutil.which("mpv")
+    if mpv and ext in PLAYABLE_EXTS:
+        ok, detail = _launch([mpv, "--player-operation-mode=pseudo-gui", "--", path], grace=1.5)
+        if ok:
+            return {"ok": True, "player": "mpv", "path": path}
+        attempts = [f"mpv: {detail or 'failed'}"]
+    else:
+        attempts = []
+
+    for name in (["xdg-open"], ["gio", "open"]):
+        exe = shutil.which(name[0])
+        if not exe:
+            continue
+        ok, detail = _launch([exe, *name[1:], path], grace=1.5)
+        if ok:
+            return {"ok": True, "player": name[0], "path": path}
+        attempts.append(f"{name[0]}: {detail or 'failed'}")
+
+    raise HTTPException(500, "could not open a player: " + (" | ".join(attempts) or "none available"))
 
 
 def _reveal(path: str, open_file: bool = False) -> dict:
@@ -572,7 +634,7 @@ def play_item(item_key: str) -> dict:
     item = db.get_item(item_key)
     if not item or not item.get("path"):
         raise HTTPException(404, "item not found")
-    return _reveal(item["path"], open_file=True)
+    return _play_file(item["path"])
 
 
 @app.get("/api/media/{item_key}")
