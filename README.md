@@ -202,6 +202,11 @@ select the `extension` folder. Open any YouTube video and the controls appear ne
 
 - **Download ▾** — best, 4K, 1440p, 1080p, 720p, 480p, or audio as MP3 / M4A / FLAC.
 - **Subscribe** — follows the channel in Media Vault (no backfill; existing videos are untouched).
+- **Search results, channel grids, home, sidebars** — a `⤓` badge on every thumbnail: click for the
+  video, **shift-click** for MP3.
+- **Channel pages** — a floating pill that reads *Subscribe*, then *Fetch new* once you follow the
+  channel (it triggers a subscription run for that channel only).
+- **Anywhere** — right-click a video link → *Media Vault: download this video / audio (MP3)*.
 - A dot shows whether the local service is reachable; the toolbar icon opens settings.
 
 The token is required because Media Vault listens on `127.0.0.1`; `extension/config.js` holds it

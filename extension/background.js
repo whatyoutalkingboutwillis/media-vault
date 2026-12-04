@@ -66,6 +66,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         case 'subscriptions':
           sendResponse({ ok: true, data: await api('/api/subscriptions') });
           break;
+        case 'runSub':
+          sendResponse({ ok: true, data: await api(`/api/subscriptions/${msg.id}/run`, 'POST', {}) });
+          break;
         case 'subscribe':
           sendResponse({
             ok: true,
@@ -89,3 +92,47 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 });
 
 chrome.action.onClicked.addListener(() => chrome.runtime.openOptionsPage());
+
+// ---------------------------------------------------------------- right-click menu
+const VIDEO_PATTERNS = ['*://*.youtube.com/watch*', '*://youtu.be/*', '*://*.youtube.com/shorts/*'];
+
+function buildMenus() {
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: 'mv-link-video',
+      title: 'Media Vault: download this video',
+      contexts: ['link'],
+      targetUrlPatterns: VIDEO_PATTERNS,
+    });
+    chrome.contextMenus.create({
+      id: 'mv-link-audio',
+      title: 'Media Vault: download audio (MP3)',
+      contexts: ['link'],
+      targetUrlPatterns: VIDEO_PATTERNS,
+    });
+    chrome.contextMenus.create({
+      id: 'mv-page-video',
+      title: 'Media Vault: download this page',
+      contexts: ['page'],
+      documentUrlPatterns: VIDEO_PATTERNS,
+    });
+  });
+}
+
+chrome.runtime.onInstalled.addListener(buildMenus);
+chrome.runtime.onStartup.addListener(buildMenus);
+
+chrome.contextMenus.onClicked.addListener((info) => {
+  const url = info.linkUrl || info.pageUrl;
+  if (!url) return;
+  const audio = info.menuItemId === 'mv-link-audio';
+  api('/api/jobs', 'POST', {
+    url,
+    kind: audio ? 'audio' : 'video',
+    quality: 'best',
+    ...(audio ? { audio_format: 'mp3' } : {}),
+  }).catch((err) => {
+    // No page to toast into (a context menu has no content script guarantee) — log it.
+    console.warn('Media Vault:', err.message);
+  });
+});

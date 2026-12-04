@@ -1,4 +1,9 @@
-// Media Vault for YouTube — puts Download / Subscribe buttons on the watch page.
+// Media Vault for YouTube — Download / Subscribe controls on YouTube itself.
+//   watch pages      → inline buttons next to Like/Share
+//   shorts           → floating control
+//   search/channel/home → a ⤓ badge on every thumbnail (shift-click = MP3)
+//   channel pages    → floating Subscribe / Fetch-new pill
+//   anywhere         → right-click a video link (handled in background.js)
 (() => {
   if (window.__mvInjected) return;
   window.__mvInjected = true;
@@ -24,20 +29,48 @@
       }
     });
 
-  const videoId = () => {
-    const url = new URL(location.href);
-    if (url.pathname === '/watch') return url.searchParams.get('v');
-    const m = url.pathname.match(/^\/shorts\/([\w-]{11})/);
-    return m ? m[1] : null;
-  };
+  // ------------------------------------------------------------------ identity
+  const watchUrl = (id) => `https://www.youtube.com/watch?v=${id}`;
 
-  const channelId = () => {
+  function videoIdFromHref(href) {
+    try {
+      const url = new URL(href, location.origin);
+      if (url.pathname === '/watch') return url.searchParams.get('v');
+      const m = url.pathname.match(/^\/shorts\/([\w-]{11})/);
+      return m ? m[1] : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function videoId() {
+    return videoIdFromHref(location.href);
+  }
+
+  const isChannelPage = () => /^\/(@|channel\/|c\/|user\/)/.test(location.pathname);
+
+  function channelUrl() {
+    const canonical = document.querySelector('link[rel="canonical"]');
+    if (canonical && /\/channel\/[\w-]+/.test(canonical.href)) return canonical.href;
+    return location.origin + location.pathname.split('?')[0];
+  }
+
+  function channelId() {
     const meta = document.querySelector('meta[itemprop="channelId"]');
     if (meta && meta.content) return meta.content;
     const link = document.querySelector('ytd-video-owner-renderer a[href^="/channel/"], #owner a[href^="/channel/"]');
-    const m = link && link.getAttribute('href').match(/\/channel\/([\w-]+)/);
-    return m ? m[1] : null;
-  };
+    const fromLink = link && link.getAttribute('href').match(/\/channel\/([\w-]+)/);
+    if (fromLink) return fromLink[1];
+    const fromCanonical = channelUrl().match(/\/channel\/([\w-]+)/);
+    return fromCanonical ? fromCanonical[1] : null;
+  }
+
+  function channelName() {
+    const el = document.querySelector(
+      'ytd-channel-name #text, #channel-name #text, #text.ytd-channel-name, ytd-video-owner-renderer #channel-name a'
+    );
+    return el ? el.textContent.trim() : '';
+  }
 
   // ------------------------------------------------------------------ toast
   let toastTimer = null;
@@ -55,32 +88,36 @@
   }
 
   // ------------------------------------------------------------------ actions
-  async function queue(format) {
-    const id = videoId();
-    if (!id) return;
+  async function queue(format, url) {
+    const target = url && url.includes('/watch') ? url : videoId() ? watchUrl(videoId()) : null;
+    if (!target) {
+      toast('Media Vault: no video on this page', 'error');
+      return { ok: false, error: 'no video' };
+    }
     const res = await send({
       type: 'queue',
-      url: `https://www.youtube.com/watch?v=${id}`,
+      url: target,
       kind: format.kind,
       quality: format.quality,
       audio_format: format.audio_format,
     });
     if (!res.ok) {
       toast(`Media Vault: ${res.error}`, 'error');
-      return;
+      return res;
     }
     const created = (res.data && res.data.created) || [];
     const skipped = (res.data && res.data.skipped) || [];
     if (created.length) toast(`Queued ${format.label} ✓`, 'ok');
     else if (skipped.length) toast(`Already in the vault — ${skipped[0].reason}`, 'warn');
     else toast('Queued ✓', 'ok');
+    return res;
   }
 
   async function subscribe() {
     const cid = channelId();
     if (!cid) {
       toast('Media Vault: channel not found on this page', 'error');
-      return;
+      return null;
     }
     const url = `https://www.youtube.com/channel/${cid}`;
     const existing = await send({ type: 'subscriptions' });
@@ -88,62 +125,78 @@
       const subs = (existing.data && existing.data.subscriptions) || [];
       const match = subs.find((s) => String(s.url || '').includes(cid));
       if (match) {
-        toast(`Already subscribed in Media Vault (${match.name || 'channel'})`, 'warn');
-        return;
+        toast(`Already subscribed (${match.name || 'channel'})`, 'warn');
+        return match;
       }
     }
-    const name = (document.querySelector('ytd-channel-name #text a, #owner #channel-name a') || {}).textContent || '';
-    const res = await send({ type: 'subscribe', url, name: name.trim() });
-    toast(res.ok ? `Subscribed${name ? ` to ${name.trim()}` : ''} ✓` : `Media Vault: ${res.error}`, res.ok ? 'ok' : 'error');
+    const res = await send({ type: 'subscribe', url, name: channelName() });
+    if (!res.ok) {
+      toast(`Media Vault: ${res.error}`, 'error');
+      return null;
+    }
+    toast(`Subscribed${channelName() ? ` to ${channelName()}` : ''} ✓`, 'ok');
+    return res.data;
   }
 
   // ------------------------------------------------------------------ UI
-  function build() {
-    const wrap = document.createElement('div');
-    wrap.id = 'mv-actions';
-    wrap.innerHTML = `
-      <div class="mv-split">
-        <button class="mv-btn mv-main" title="Queue with your Media Vault">
-          <span class="mv-dot" id="mv-dot"></span> Download
-        </button>
-        <button class="mv-btn mv-caret" title="Choose a format" aria-label="Choose a format">▾</button>
-      </div>
-      <div class="mv-menu" id="mv-menu" hidden>
-        ${FORMATS.map(
-          (f, i) =>
-            `<button class="mv-item" data-i="${i}">
-               <span class="mv-item-kind">${f.kind === 'audio' ? '♪' : '▶'}</span>${f.label}
-             </button>`
-        ).join('')}
-        <button class="mv-item mv-open"><span class="mv-item-kind">↗</span>Open Media Vault</button>
-      </div>
-      <button class="mv-btn mv-sub" title="Follow this channel in Media Vault">Subscribe</button>
-    `;
+  // YouTube enforces Trusted Types (`require-trusted-types-for 'script'`), so assigning a
+  // plain string to innerHTML throws. Every node is built with DOM calls instead.
+  function h(tag, attrs = {}, children = []) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(attrs)) {
+      if (key === 'class') node.className = value;
+      else if (key === 'text') node.textContent = value;
+      else node.setAttribute(key, value);
+    }
+    for (const child of [].concat(children)) node.append(child);
+    return node;
+  }
 
-    wrap.querySelector('.mv-main').addEventListener('click', () => queue(FORMATS[0]));
-    wrap.querySelector('.mv-caret').addEventListener('click', (e) => {
-      e.stopPropagation();
-      const menu = wrap.querySelector('#mv-menu');
-      menu.hidden = !menu.hidden;
-    });
-    wrap.querySelectorAll('.mv-item[data-i]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        wrap.querySelector('#mv-menu').hidden = true;
-        queue(FORMATS[Number(btn.dataset.i)]);
+  function build() {
+    const dot = h('span', { class: 'mv-dot', id: 'mv-dot' });
+    const main = h('button', { class: 'mv-btn mv-main', title: 'Queue with your Media Vault' }, [
+      dot,
+      ' Download',
+    ]);
+    const caret = h('button', { class: 'mv-btn mv-caret', title: 'Choose a format' }, ['▾']);
+    caret.setAttribute('aria-label', 'Choose a format');
+
+    const menu = h('div', { class: 'mv-menu', id: 'mv-menu' });
+    menu.hidden = true;
+    FORMATS.forEach((f, i) => {
+      const item = h('button', { class: 'mv-item', 'data-i': String(i) }, [
+        h('span', { class: 'mv-item-kind', text: f.kind === 'audio' ? '♪' : '▶' }),
+        f.label,
+      ]);
+      item.addEventListener('click', () => {
+        menu.hidden = true;
+        queue(FORMATS[i]);
       });
+      menu.append(item);
     });
-    wrap.querySelector('.mv-open').addEventListener('click', async () => {
+    const openBtn = h('button', { class: 'mv-item mv-open' }, [
+      h('span', { class: 'mv-item-kind', text: '↗' }),
+      'Open Media Vault',
+    ]);
+    openBtn.addEventListener('click', async () => {
       const res = await send({ type: 'openUrl' });
       if (res.ok && res.url) window.open(res.url, '_blank', 'noopener');
       else toast(`Media Vault: ${res.error || 'unknown error'}`, 'error');
     });
-    wrap.querySelector('.mv-sub').addEventListener('click', subscribe);
+    menu.append(openBtn);
 
+    const subBtn = h('button', { class: 'mv-btn mv-sub', title: 'Follow this channel in Media Vault' }, ['Subscribe']);
+    subBtn.addEventListener('click', subscribe);
+
+    const wrap = h('div', { id: 'mv-actions' }, [h('div', { class: 'mv-split' }, [main, caret]), menu, subBtn]);
+
+    main.addEventListener('click', () => queue(FORMATS[0]));
+    caret.addEventListener('click', (e) => {
+      e.stopPropagation();
+      menu.hidden = !menu.hidden;
+    });
     document.addEventListener('click', (e) => {
-      if (!wrap.contains(e.target)) {
-        const menu = wrap.querySelector('#mv-menu');
-        if (menu) menu.hidden = true;
-      }
+      if (!wrap.contains(e.target)) menu.hidden = true;
     });
 
     return wrap;
@@ -186,22 +239,114 @@
     markConnection(wrap);
   }
 
+  // ------------------------------------------------------------------ thumbnail badges
+  function badgeFor(id) {
+    const btn = document.createElement('button');
+    btn.className = 'mv-badge';
+    btn.textContent = '⤓';
+    btn.title = 'Media Vault — click: download video · shift-click: MP3';
+    btn.addEventListener('click', async (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const audio = e.shiftKey;
+      btn.textContent = '…';
+      btn.classList.add('mv-busy');
+      const res = await queue(
+        audio ? { label: 'MP3', kind: 'audio', quality: 'best', audio_format: 'mp3' } : FORMATS[0],
+        watchUrl(id)
+      );
+      btn.classList.remove('mv-busy');
+      btn.textContent = res && res.ok ? '✓' : '!';
+      btn.classList.toggle('mv-done', !!(res && res.ok));
+      setTimeout(() => {
+        btn.textContent = '⤓';
+        btn.classList.remove('mv-done');
+      }, 2500);
+    });
+    return btn;
+  }
+
+  function decorateThumbnails() {
+    const links = document.querySelectorAll(
+      'a#thumbnail[href*="/watch?v="], a#thumbnail[href*="/shorts/"], ytd-reel-item-renderer a[href*="/shorts/"]'
+    );
+    for (const link of links) {
+      const holder = link.closest('ytd-thumbnail') || link.parentElement;
+      if (!holder || holder.querySelector(':scope > .mv-badge')) continue;
+      const id = videoIdFromHref(link.href);
+      if (!id) continue;
+      if (getComputedStyle(holder).position === 'static') holder.style.position = 'relative';
+      holder.appendChild(badgeFor(id));
+    }
+  }
+
+  // ------------------------------------------------------------------ channel pill
+  async function placeChannelPill() {
+    if (document.getElementById('mv-channel')) return;
+    const dot = h('span', { class: 'mv-dot', id: 'mv-cdot' });
+    const label = h('span', { id: 'mv-ctext', text: 'Media Vault' });
+    const btn = h('button', { class: 'mv-btn mv-chip' }, [dot, label]);
+    const pill = h('div', { id: 'mv-channel' }, [btn]);
+    document.documentElement.appendChild(pill);
+
+    const subs = await send({ type: 'subscriptions' });
+    if (!subs.ok) {
+      dot.className = 'mv-dot mv-bad';
+      label.textContent = 'Media Vault offline';
+      btn.title = `Media Vault unreachable: ${subs.error}`;
+      return;
+    }
+
+    const cid = channelId();
+    const match = cid
+      ? ((subs.data && subs.data.subscriptions) || []).find((s) => String(s.url || '').includes(cid))
+      : null;
+
+    if (match) {
+      dot.className = 'mv-dot mv-ok';
+      label.textContent = 'Fetch new';
+      btn.title = `Subscribed — check ${match.name || 'this channel'} for new videos`;
+      btn.addEventListener('click', async () => {
+        label.textContent = 'Checking…';
+        const res = await send({ type: 'runSub', id: match.id });
+        label.textContent = 'Fetch new';
+        if (!res.ok) toast(`Media Vault: ${res.error}`, 'error');
+        else toast('Checking this channel for new videos…', 'ok');
+      });
+    } else {
+      dot.className = 'mv-dot';
+      label.textContent = 'Subscribe';
+      btn.title = 'Follow this channel in Media Vault';
+      btn.addEventListener('click', async () => {
+        label.textContent = 'Subscribing…';
+        const created = await subscribe();
+        label.textContent = created ? 'Fetch new' : 'Subscribe';
+        if (created) dot.className = 'mv-dot mv-ok';
+      });
+    }
+  }
+
+  // ------------------------------------------------------------------ lifecycle
   let lastKey = '';
 
   function ensure() {
-    const path = location.pathname;
-    const id = videoId();
-    const key = `${path}|${id || ''}`;
-    const existing = document.getElementById('mv-actions');
+    decorateThumbnails();
 
-    // Same video and our button is still attached → nothing to do. YouTube mutates the DOM
-    // constantly (progress bar, comments); rebuilding on every tick would flicker the menu.
+    const key = `${location.pathname}|${location.search}|${videoId() || ''}`;
+    const existing = document.getElementById('mv-actions');
+    // Same page and our node is still attached → leave it alone. YouTube mutates the DOM
+    // constantly; rebuilding on every tick would flicker the menu.
     if (existing && existing.isConnected && key === lastKey) return;
     if (existing) existing.remove();
     lastKey = key;
 
-    if (path === '/watch' && id) placeWatchPage();
-    else if (path.startsWith('/shorts/') && id) placeShorts();
+    const pill = document.getElementById('mv-channel');
+    if (pill && !isChannelPage()) pill.remove();
+
+    if (location.pathname === '/watch' && videoId()) placeWatchPage();
+    else if (location.pathname.startsWith('/shorts/') && videoId()) placeShorts();
+
+    if (isChannelPage()) placeChannelPill().catch(() => {});
   }
 
   let pending = null;
@@ -216,7 +361,10 @@
     }, wait);
   }
 
-  document.addEventListener('yt-navigate-finish', schedule);
+  document.addEventListener('yt-navigate-finish', () => {
+    lastKey = ''; // force a rebuild on navigation
+    schedule();
+  });
   new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
   ensure();
 })();

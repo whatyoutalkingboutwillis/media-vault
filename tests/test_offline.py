@@ -1213,6 +1213,23 @@ class ExtensionTests(unittest.TestCase):
         for needle in ("'2160'", "'1080'", "'720'", "'mp3'", "'m4a'", "'flac'", "Subscribe"):
             self.assertIn(needle, source)
 
+    def test_never_assigns_innerhtml(self):
+        """YouTube enforces Trusted Types: `el.innerHTML = "..."` throws there."""
+        import re
+
+        source = (self.root / "content.js").read_text()
+        self.assertIsNone(re.search(r"\.innerHTML\s*=", source), "innerHTML assignment breaks on youtube.com")
+        self.assertIsNone(re.search(r"\.outerHTML\s*=", source))
+
+    def test_covers_listings_channel_pages_and_context_menu(self):
+        source = (self.root / "content.js").read_text()
+        for needle in ("mv-badge", "mv-channel", "ytd-thumbnail", "runSub", "decorateThumbnails"):
+            self.assertIn(needle, source)
+        background = (self.root / "background.js").read_text()
+        self.assertIn("contextMenus.create", background)
+        manifest = json.loads((self.root / "manifest.json").read_text())
+        self.assertIn("contextMenus", manifest["permissions"])
+
 
 if __name__ == "__main__":
     unittest.main()

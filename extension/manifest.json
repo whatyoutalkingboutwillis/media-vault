@@ -3,7 +3,7 @@
   "name": "Media Vault for YouTube",
   "version": "1.0.0",
   "description": "Queue the video you're watching into your own Media Vault — video or audio — and subscribe to the channel in one click.",
-  "permissions": ["storage"],
+  "permissions": ["storage", "contextMenus"],
   "host_permissions": [
     "http://127.0.0.1:8765/*",
     "http://localhost:8765/*"
