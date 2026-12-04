@@ -14,6 +14,17 @@ yt-dlp's Python API. Queue-based, crash-safe, and deliberately dressed for a hos
 ./run.sh --check          # doctor: engine, ffmpeg, JS runtime, deps, data dir, free space
 ```
 
+Run it as a **systemd user service** so it survives logout and restarts on crash:
+
+```bash
+./.venv/bin/python -m app.cli install-service     # enabled + auto-restart, port 8765
+systemctl --user status media-vault
+./.venv/bin/python -m app.cli remove-service      # undo
+```
+
+The installer also drops an autostart helper that imports `DISPLAY`/`WAYLAND_DISPLAY` into the
+user manager at login, so **Play** keeps working when the server runs as a service.
+
 The launcher is self-healing: if the virtualenv lost a dependency (or was never created),
 it repairs it before starting instead of failing mid-download. Launching it while the app is
 already running just opens the existing instance.
@@ -122,10 +133,11 @@ How "new" is decided — this is the part that matters:
 - An item that was already **tried and failed** is skipped without ending the walk — one broken
   video can't freeze the subscription.
 - Only *Max new per run* items are ever enqueued, so a big channel is pulled in bounded batches.
-- Per-subscription `download_archive` file (`~/.local/share/youtube-downloader/archives/sub-N.archive`)
-  is written by yt-dlp on success — re-runs are cheap and idempotent even across crashes.
-- If yt-dlp skips a video because the archive already has it, the job is marked **skipped**, not
-  failed (it is not an error).
+- **Dedupe lives in the database, not in yt-dlp's archive file.** `jobs` + `items` know exactly
+  what was downloaded, is in flight, or already failed. (A `--download-archive` was tried and
+  removed: when yt-dlp walks a playlist it records ids for entries it never downloaded, which
+  silently marks whole catalogues as done.)
+- If yt-dlp skips a video it *has* downloaded, the job is marked **skipped**, not failed.
 - Runs while the GUI is open (a scheduler thread honours each interval). The **systemd user timer**
   covers the rest — it calls the same headless entry point (`python -m app.subscriptions run-due`),
   so it works with the app closed and survives reboots (`Persistent=true`).
@@ -160,6 +172,21 @@ Failure taxonomy (all of it maps to a defined behaviour, not a traceback):
 
 If a video is geo-blocked, age-gated behind payment, or DRM-protected, the app stops and tells
 you — it does not try to defeat those. Cookies are for **your own** signed-in session.
+
+### When YouTube bot-walls your IP
+
+`Sign in to confirm you're not a bot` is (usually) an **IP-level** block, not a per-video
+problem: every player client can fail at once, and plain `yt-dlp` fails too. The app parks those
+jobs as **needs auth** instead of retrying forever. In order of preference:
+
+1. **Cookies from a signed-in browser** — Settings → Cookies → *Read from a browser profile*
+   (pick the browser you're logged into YouTube with), then **Retry failed**. Chrome on Linux
+   needs `secretstorage` (already in `requirements.txt`).
+2. **Slow down** — one job at a time, one fragment, a sleep between requests (Settings →
+   Politeness). A big burst is what usually triggers the wall.
+3. **Wait it out** — these blocks are often temporary (hours), or change egress (VPN/proxy you
+   are entitled to use).
+
 
 ## How it's built
 

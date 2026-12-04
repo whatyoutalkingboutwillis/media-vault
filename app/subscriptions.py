@@ -327,7 +327,6 @@ def run_subscription(
         cfg["download_dir"] = os.path.expanduser(sub["destination"])
 
     started = time.time()
-    archived = read_archive(archive_path)
     library_ids = _library_ids()
     active_urls, attempted_urls = _known_sets()
 
@@ -345,7 +344,7 @@ def run_subscription(
         picked.extend(
             select_new(
                 entries,
-                archived=archived,
+                archived=set(),  # DB is the source of truth; see note below
                 library_ids=library_ids,
                 active_urls=active_urls,
                 attempted_urls=attempted_urls,
@@ -388,7 +387,9 @@ def run_subscription(
             playlist_index=entry.get("playlist_index"),
             subscription_id=sub_id,
             options={
-                "download_archive": archive_path,
+                # Deliberately no `download_archive`: yt-dlp records ids for entries it never
+                # downloaded when it walks a playlist (seen twice here), which silently marks
+                # whole catalogues as "done". The jobs/items tables are the source of truth.
                 "kind": sub.get("kind") or "video",
                 "quality": str(sub.get("quality") or "1080"),
                 **({"download_dir": os.path.expanduser(sub["destination"])} if sub.get("destination") else {}),

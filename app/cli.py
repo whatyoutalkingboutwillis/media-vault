@@ -320,6 +320,87 @@ def cmd_install_desktop(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_install_service(args: argparse.Namespace) -> int:
+    """Install Media Vault as a systemd *user* service so it survives logout and restarts on crash."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    python = root / ".venv" / "bin" / "python"
+    if not python.exists():
+        python = Path(sys.executable)
+    host = args.host or "127.0.0.1"
+    port = args.port or 8765
+
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    unit_dir = config_home / "systemd" / "user"
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    unit = unit_dir / "media-vault.service"
+    unit.write_text(
+        "[Unit]\n"
+        "Description=Media Vault downloader\n"
+        "After=network-online.target\n"
+        "Wants=network-online.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"WorkingDirectory={root}\n"
+        f"ExecStart={python} -m app --host {host} --port {port} --no-browser\n"
+        "Restart=on-failure\n"
+        "RestartSec=3\n"
+        "Environment=PYTHONUNBUFFERED=1\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=default.target\n",
+        encoding="utf-8",
+    )
+
+    # Play needs a graphical session; systemd --user doesn't inherit DISPLAY on its own,
+    # so re-import it at login and restart the service with it.
+    autostart = config_home / "autostart"
+    autostart.mkdir(parents=True, exist_ok=True)
+    (autostart / "media-vault-env.desktop").write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Media Vault (session environment)\n"
+        "Comment=Give the Media Vault service access to the graphical session\n"
+        'Exec=sh -c "systemctl --user import-environment DISPLAY WAYLAND_DISPLAY; '
+        'systemctl --user restart media-vault.service"\n'
+        "Terminal=false\n"
+        "NoDisplay=true\n"
+        "X-GNOME-Autostart-enabled=true\n",
+        encoding="utf-8",
+    )
+
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+    proc = subprocess.run(
+        ["systemctl", "--user", "enable", "--now", "media-vault.service"],
+        capture_output=True, text=True,
+    )
+    ok = proc.returncode == 0
+    print(("service installed and started" if ok else "service install failed") + f": {unit}")
+    if proc.stderr.strip():
+        print(proc.stderr.strip()[-400:])
+    print(f"  port {port} · autostart helper: {autostart / 'media-vault-env.desktop'}")
+    print("  status: systemctl --user status media-vault")
+    return 0 if ok else 1
+
+
+def cmd_remove_service(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    subprocess.run(["systemctl", "--user", "disable", "--now", "media-vault.service"], check=False)
+    removed = []
+    for path in (config_home / "systemd" / "user" / "media-vault.service",
+                 config_home / "autostart" / "media-vault-env.desktop"):
+        if path.is_file():
+            path.unlink()
+            removed.append(str(path))
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+    print("removed: " + (", ".join(removed) if removed else "nothing installed"))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="media-vault", description="Media Vault downloader CLI")
     parser.add_argument("--version", action="store_true")
@@ -409,6 +490,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     desktop = sub.add_parser("install-desktop", help="install the desktop menu entry")
     desktop.set_defaults(func=cmd_install_desktop)
+
+    service = sub.add_parser("install-service", help="run Media Vault as a systemd user service")
+    service.add_argument("--host", default=None)
+    service.add_argument("--port", type=int, default=None)
+    service.set_defaults(func=cmd_install_service)
+
+    unservice = sub.add_parser("remove-service", help="remove the systemd user service")
+    unservice.set_defaults(func=cmd_remove_service)
 
     return parser
 

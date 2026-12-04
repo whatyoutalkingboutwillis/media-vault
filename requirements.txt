@@ -2,3 +2,5 @@
 yt-dlp[default,curl-cffi]>=2026.11.23
 fastapi>=0.115
 uvicorn>=0.30
+# Chrome/Chromium cookie decryption on Linux (--cookies-from-browser chrome)
+secretstorage; sys_platform == "linux"

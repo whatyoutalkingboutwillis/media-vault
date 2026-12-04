@@ -507,12 +507,12 @@ class SubscriptionTests(unittest.TestCase):
             second = self.subs.run_subscription(self.subs.get_sub(sub["id"]), db.load_settings())
             self.assertEqual(second["created"], 0)
 
-            # pretend the downloads finished and yt-dlp wrote its archive; still nothing new
-            for job_id in first["job_ids"]:
+            # pretend the downloads finished and landed in the library; still nothing new.
+            # (the DB, not yt-dlp's archive file, is what decides this now)
+            for job_id, vid in zip(first["job_ids"], ["v0", "v1"]):
                 db.update_job(job_id, status="done")
-            path = self.subs.get_sub(sub["id"])["archive_path"]
-            with open(path, "w", encoding="utf-8") as handle:
-                handle.write("youtube v0\nyoutube v1\n")
+                db.add_item({"video_id": vid, "title": vid, "kind": "video", "ext": "mkv",
+                             "path": f"/tmp/{vid}.mkv", "filesize": 1, "meta": {}})
             third = self.subs.run_subscription(self.subs.get_sub(sub["id"]), db.load_settings())
             self.assertEqual(third["created"], 0)
 
