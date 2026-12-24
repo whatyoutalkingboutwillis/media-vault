@@ -62,5 +62,4 @@ Everything here came out of running the app against a real 320-item library on a
 
 - First release: queue, library, subscriptions, retries with backoff, failure taxonomy
   (auth / geo / unavailable / engine / environment), client ladder, systemd service,
-  LAN access with token auth, playback by HTTP Range streaming, desktop menu entry and the
-  MIT licence.
+  LAN access with token auth, playback by HTTP Range streaming, and the desktop menu entry.
