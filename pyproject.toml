@@ -9,7 +9,7 @@ description = "A local, queue-based YouTube video & audio downloader built on yt
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "PolyForm Noncommercial 1.0.0" }
-authors = [{ name = "Raidel Rodriguez" }]
+authors = [{ name = "whatyoutalkingboutwillis" }]
 keywords = ["yt-dlp", "youtube", "downloader", "gui", "fastapi"]
 classifiers = [
     "License :: Other/Proprietary License",
