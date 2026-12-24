@@ -6,7 +6,7 @@ yt-dlp's Python API. Queue-based, crash-safe, and deliberately dressed for a hos
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue)
 ![FastAPI](https://img.shields.io/badge/FastAPI-%E2%9C%93-009688)
 ![Tests](https://img.shields.io/badge/tests-118%20offline-brightgreen)
-![License](https://img.shields.io/badge/license-MIT-green)
+![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial-blue)
 
 **v1.2** · FastAPI + vanilla JS · SQLite (WAL) · 118 offline tests · MIT
 
@@ -282,4 +282,4 @@ bypass, no bulk-redistribution tooling. Cookies are live credentials: never comm
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[PolyForm Noncommercial 1.0.0](LICENSE) — free to read, learn from, and use for **noncommercial** purposes. **Commercial use is not permitted** without a separate license from the author.
