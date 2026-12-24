@@ -8,7 +8,7 @@ yt-dlp's Python API. Queue-based, crash-safe, and deliberately dressed for a hos
 ![Tests](https://img.shields.io/badge/tests-118%20offline-brightgreen)
 ![License](https://img.shields.io/badge/license-PolyForm%20Noncommercial-blue)
 
-**v1.2** · FastAPI + vanilla JS · SQLite (WAL) · 118 offline tests · MIT
+**v1.2** · FastAPI + vanilla JS · SQLite (WAL) · 118 offline tests · PolyForm Noncommercial
 
 | | | | | |
 |---|---|---|---|---|
