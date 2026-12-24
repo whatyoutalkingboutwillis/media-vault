@@ -81,6 +81,29 @@ def _clean_title(path: Path) -> str:
     return stem.replace(".temp", "").strip(" ._-") or path.stem
 
 
+def sweep_temp_siblings(path: str | os.PathLike) -> int:
+    """Delete `.temp.<ext>` leftovers for the video that just finished downloading.
+
+    yt-dlp merges streams through `<name>.temp.<ext>`; an interrupted or cancelled merge leaves it
+    behind (249 MB next to a finished file, in practice). The finished file makes it dead weight,
+    and only this video's leftovers are touched.
+    """
+    target = Path(path)
+    match = ID_RE.search(target.name)
+    if not match or not target.parent.is_dir():
+        return 0
+    removed = 0
+    for candidate in target.parent.glob(f"*{match.group(1)}*.temp.*"):
+        if candidate == target or not candidate.is_file():
+            continue
+        try:
+            candidate.unlink()
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def adopt_orphans(download_dir: str | os.PathLike, dry_run: bool = False) -> dict:
     """Register media files on disk that the library is missing, and clean yt-dlp leftovers.
 

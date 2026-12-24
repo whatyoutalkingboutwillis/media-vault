@@ -13,6 +13,7 @@ import traceback
 
 from . import db
 from . import engine
+from . import maintenance
 
 TERMINAL = {"done", "failed", "cancelled", "skipped"}
 BACKOFF_BASE = 30
@@ -386,10 +387,12 @@ class Runner:
                 "meta": _meta_subset(info),
             }
         )
+        swept = maintenance.sweep_temp_siblings(path)
         db.add_event(
             job_id,
             "info",
-            f"done → {path} via {result.client_used}",
+            f"done → {path} via {result.client_used}"
+            + (f" (removed {swept} merge leftover)" if swept else ""),
         )
         notify(settings, "Download finished", info.get("title") or job["url"])
 

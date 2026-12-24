@@ -1384,5 +1384,28 @@ class DiskGuardTests(unittest.TestCase):
         self.assertEqual(len(events), 1)
 
 
+class TempSweepTests(unittest.TestCase):
+    """The app must not leave its own merge leftovers behind."""
+
+    def test_removes_only_this_videos_temp_files(self):
+        import pathlib
+        import tempfile
+
+        from app import maintenance
+
+        root = pathlib.Path(tempfile.mkdtemp())
+        final = root / "A video [abcdefghijk].mkv"
+        final.write_bytes(b"x" * 10)
+        leftover = root / "A video [abcdefghijk].temp.mkv"
+        leftover.write_bytes(b"x" * 10)
+        other = root / "Another [zyxwvutsrqp].temp.mkv"
+        other.write_bytes(b"y" * 10)
+
+        self.assertEqual(maintenance.sweep_temp_siblings(final), 1)
+        self.assertFalse(leftover.exists())
+        self.assertTrue(other.exists(), "another video's leftover is not ours to delete")
+        self.assertTrue(final.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
