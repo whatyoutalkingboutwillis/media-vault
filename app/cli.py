@@ -412,6 +412,9 @@ def cmd_prune(args: argparse.Namespace) -> int:
         f"removed {result['removed']} partial file(s), freed "
         f"{result['freed'] / 1048576:.0f} MiB from {result['dir']}"
     )
+    if args.logs:
+        dropped = db.prune_events(days=args.logs)
+        print(f"removed {dropped} log line(s) older than {args.logs:g} days")
     return 0
 
 
@@ -556,6 +559,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     prune = sub.add_parser("prune", help="delete abandoned partial downloads")
     prune.add_argument("--days", type=float, default=7.0, help="keep partials newer than this")
+    prune.add_argument("--logs", type=float, default=0, help="also drop log lines older than N days")
     prune.set_defaults(func=cmd_prune)
 
     adopt = sub.add_parser("adopt", help="register media files on disk that are missing from the library")

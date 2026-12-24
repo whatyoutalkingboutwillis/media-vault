@@ -1,8 +1,9 @@
-"""Subscriptions: a source URL + filters + schedule + its own download archive.
+"""Subscriptions: a source URL + filters + a schedule.
 
-A subscription is *data*, not a cron line with options baked in. Each one keeps a
-`--download-archive` file so re-runs are cheap and idempotent: a video is only ever
-enqueued once, even across crashes, restarts and timer runs.
+A subscription is *data*, not a cron line with options baked in. Dedupe lives in the database
+(`jobs` + `items` know what was downloaded, is in flight or already failed) — deliberately **not**
+in yt-dlp's `--download-archive`, which records ids for entries it only enumerated and silently
+marks whole catalogues as done.
 
 Headless entry point (what the systemd timer calls):
 
@@ -16,6 +17,7 @@ import re
 import stat
 import subprocess
 import time
+import urllib.parse
 
 from . import db, engine
 
@@ -83,6 +85,22 @@ def get_sub(sub_id: int) -> dict | None:
     )
 
 
+def normalise_channel_url(url: str) -> str:
+    """Identity for a subscription source: scheme/host case, query, fragment and slash noise gone."""
+    parsed = urllib.parse.urlsplit((url or "").strip())
+    host = (parsed.netloc or "").lower()
+    path = (parsed.path or "").rstrip("/")
+    return f"{parsed.scheme.lower()}://{host}{path}" if host else (url or "").strip().rstrip("/")
+
+
+def find_sub_for_url(url: str) -> dict | None:
+    wanted = normalise_channel_url(url)
+    for sub in list_subs():
+        if normalise_channel_url(str(sub.get("url") or "")) == wanted:
+            return sub
+    return None
+
+
 def create_sub(
     *,
     url: str,
@@ -102,6 +120,12 @@ def create_sub(
     if not str(url).startswith(("http://", "https://")):
         raise ValueError("subscription URL must be http(s)")
     kind = kind if kind in ("video", "audio") else "video"
+
+    # Idempotent: subscribing to a channel twice is a footgun, not a feature.
+    existing = find_sub_for_url(url)
+    if existing:
+        return int(existing["id"])
+
     conn = db.connect()
     now = time.time()
     with conn:

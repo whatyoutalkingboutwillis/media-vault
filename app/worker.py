@@ -17,6 +17,7 @@ from . import engine
 TERMINAL = {"done", "failed", "cancelled", "skipped"}
 BACKOFF_BASE = 30
 BACKOFF_CAP = 900
+MIN_FREE_BYTES = 2 * 2 ** 30  # stop claiming work below this much free space
 
 
 def notify(settings: dict, title: str, body: str) -> None:
@@ -135,6 +136,9 @@ class Runner:
                         "WHERE status='retry_wait' AND available_at<=?",
                         (now,),
                     )
+                if self._disk_is_full(settings):
+                    time.sleep(15)  # leave jobs queued; do not burn attempts on a full disk
+                    continue
                 limit = max(1, min(6, int(settings.get("max_parallel_jobs") or 2)))
                 while self.running_count() < limit and not self._stop.is_set():
                     job = self._claim(now)
@@ -152,6 +156,31 @@ class Runner:
             except Exception:  # keep the supervisor alive no matter what
                 db.add_event(None, "error", "supervisor error: " + traceback.format_exc()[-1200:])
             time.sleep(0.75)
+
+    def _disk_is_full(self, settings: dict) -> bool:
+        """Refuse to start downloads when the target filesystem is nearly full.
+
+        Leaving jobs queued beats failing them: a full disk is an environment problem the user
+        fixes once, not a per-job error worth burning retries on.
+        """
+        try:
+            target = os.path.expanduser(str(settings.get("download_dir") or "~/Videos/YouTube"))
+            while not os.path.exists(target) and os.path.dirname(target) != target:
+                target = os.path.dirname(target)
+            free = shutil.disk_usage(target).free
+        except OSError:
+            return False
+        if free >= MIN_FREE_BYTES:
+            self._disk_warned = 0.0
+            return False
+        if time.time() - getattr(self, "_disk_warned", 0.0) > 3600:
+            self._disk_warned = time.time()
+            db.add_event(
+                None,
+                "error",
+                f"disk full: only {free / 2 ** 30:.1f} GiB free at {target} — holding the queue",
+            )
+        return True
 
     def _claim(self, now: float) -> dict | None:
         conn = db.connect()

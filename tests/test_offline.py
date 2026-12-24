@@ -277,8 +277,22 @@ class ServerContractTests(unittest.TestCase):
             "/api/settings",
             "/api/events",
             "/api/engine/update",
+            "/api/library",
+            "/api/maintenance/prune",
+            "/api/maintenance/adopt",
         ):
             self.assertIn(expected, paths)
+
+    def test_state_payload_does_not_carry_the_library(self):
+        """The UI polls /api/state every second; hundreds of rows must not ride along."""
+        import json as _json
+
+        from app.server import state
+
+        payload = _json.loads(state().body)
+        self.assertNotIn("items", payload)
+        self.assertIn("stats", payload)
+        self.assertIn("library_count", payload["stats"])
 
     def test_url_validation_rejects_junk(self):
         from fastapi import HTTPException
@@ -1229,6 +1243,145 @@ class ExtensionTests(unittest.TestCase):
         self.assertIn("contextMenus.create", background)
         manifest = json.loads((self.root / "manifest.json").read_text())
         self.assertIn("contextMenus", manifest["permissions"])
+
+
+class LibraryQueryTests(unittest.TestCase):
+    """Paged / filtered library reads."""
+
+    def setUp(self):
+        db.init_db()
+        conn = db.connect()
+        with conn:
+            conn.execute("DELETE FROM items")
+        self._add("vid00000001", "Alpha concrete", "Chan A", "video", 500)
+        self._add("vid00000002", "Beta cutting", "Chan B", "video", 100)
+        self._add("vid00000003", "Alpha audio", "Chan A", "audio", 300)
+
+    def _add(self, vid, title, uploader, kind, size):
+        db.add_item({
+            "video_id": vid, "title": title, "uploader": uploader, "kind": kind,
+            "ext": "mkv" if kind == "video" else "mp3",
+            "path": f"/tmp/{vid}.{'mkv' if kind == 'video' else 'mp3'}",
+            "filesize": size, "meta": {},
+        })
+
+    def test_search_matches_title_channel_and_video_id(self):
+        self.assertEqual(len(db.query_items(q="Alpha")[0]), 2)
+        self.assertEqual(len(db.query_items(q="Chan B")[0]), 1)
+        self.assertEqual(len(db.query_items(q="vid00000003")[0]), 1)
+
+    def test_percent_is_a_literal_not_a_wildcard(self):
+        self.assertEqual(db.query_items(q="%")[0], [])
+
+    def test_kind_filter(self):
+        items, total = db.query_items(kind="audio")
+        self.assertEqual(total, 1)
+        self.assertEqual(items[0]["kind"], "audio")
+
+    def test_sorts(self):
+        largest = db.query_items(sort="largest")[0]
+        self.assertEqual(largest[0]["video_id"], "vid00000001")
+        self.assertEqual(largest[-1]["video_id"], "vid00000002")
+        titles = [i["title"] for i in db.query_items(sort="title")[0]]
+        self.assertEqual(titles, sorted(titles, key=str.lower))
+        # an unknown sort key must fall back to a defined order, not raise
+        self.assertEqual(
+            [i["item_key"] for i in db.query_items(sort="nonsense")[0]],
+            [i["item_key"] for i in db.query_items(sort="newest")[0]],
+        )
+
+    def test_paging_reports_the_full_total(self):
+        items, total = db.query_items(limit=2, offset=0)
+        self.assertEqual((len(items), total), (2, 3))
+        items2, _ = db.query_items(limit=2, offset=2)
+        self.assertEqual(len(items2), 1)
+        self.assertNotEqual(items[0]["item_key"], items2[0]["item_key"])
+
+    def test_limit_is_clamped(self):
+        self.assertEqual(db.query_items(limit=99999)[0].__len__(), 3)
+        self.assertEqual(len(db.query_items(limit=0)[0]), 3)
+
+
+class EventPruningTests(unittest.TestCase):
+    def test_prunes_only_old_lines(self):
+        import time as _time
+
+        db.init_db()
+        conn = db.connect()
+        with conn:
+            conn.execute("DELETE FROM events")
+            conn.execute("INSERT INTO events(job_id, ts, level, message) VALUES (NULL, ?, 'info', 'old')",
+                         (_time.time() - 40 * 86400,))
+            conn.execute("INSERT INTO events(job_id, ts, level, message) VALUES (NULL, ?, 'info', 'fresh')",
+                         (_time.time(),))
+        self.assertEqual(db.prune_events(days=30), 1)
+        rows = conn.execute("SELECT message FROM events").fetchall()
+        self.assertEqual([r["message"] for r in rows], ["fresh"])
+
+
+class SubscriptionDedupeTests(unittest.TestCase):
+    """Subscribing to the same channel twice is a footgun, so create_sub is idempotent."""
+
+    def setUp(self):
+        from app import subscriptions as _subs
+
+        self.subs = _subs
+        db.init_db()
+        conn = db.connect()
+        with conn:
+            conn.execute("DELETE FROM subscriptions")
+
+    def tearDown(self):
+        conn = db.connect()
+        with conn:
+            conn.execute("DELETE FROM subscriptions")
+
+    def test_same_channel_twice_returns_the_same_row(self):
+        first = self.subs.create_sub(url="https://www.youtube.com/@ConcreteCuttingMiami", name="A")
+        again = self.subs.create_sub(url="https://www.youtube.com/@ConcreteCuttingMiami/", name="B")
+        self.assertEqual(first, again)
+        self.assertEqual(len(self.subs.list_subs()), 1)
+
+    def test_normalisation_ignores_case_query_and_slash(self):
+        self.subs.create_sub(url="https://www.youtube.com/@Chan", name="A")
+        variants = [
+            "https://www.youtube.com/@Chan/",
+            "https://WWW.YOUTUBE.COM/@Chan",
+            "https://www.youtube.com/@Chan?view=0",
+        ]
+        for variant in variants:
+            self.assertIsNotNone(self.subs.find_sub_for_url(variant), variant)
+
+    def test_different_channels_stay_separate(self):
+        a = self.subs.create_sub(url="https://www.youtube.com/@A", name="A")
+        b = self.subs.create_sub(url="https://www.youtube.com/@B", name="B")
+        self.assertNotEqual(a, b)
+        self.assertEqual(len(self.subs.list_subs()), 2)
+
+
+class DiskGuardTests(unittest.TestCase):
+    """A full disk must hold the queue instead of failing jobs one by one."""
+
+    def test_guard_trips_below_the_threshold_and_logs_once(self):
+        import types
+        from unittest.mock import patch
+
+        from app import worker
+
+        runner = worker.Runner()
+        low = types.SimpleNamespace(free=1024, total=10 ** 12, used=10 ** 12)
+        high = types.SimpleNamespace(free=10 ** 12, total=10 ** 12, used=0)
+
+        with patch.object(worker.shutil, "disk_usage", lambda _p: low):
+            self.assertTrue(runner._disk_is_full({"download_dir": "/tmp"}))
+            self.assertTrue(runner._disk_is_full({"download_dir": "/tmp"}))  # warns at most hourly
+        with patch.object(worker.shutil, "disk_usage", lambda _p: high):
+            self.assertFalse(runner._disk_is_full({"download_dir": "/tmp"}))
+
+        events = db.connect().execute(
+            "SELECT message FROM events WHERE message LIKE 'disk full:%'"
+        ).fetchall()
+        self.assertEqual(len(events), 1)
 
 
 if __name__ == "__main__":

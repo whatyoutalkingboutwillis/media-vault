@@ -16,6 +16,7 @@
     <div class="spacer"></div>
     <span class="chip" id="chip-engine" title="yt-dlp engine version">engine …</span>
     <span class="chip" id="chip-stack" title="ffmpeg and JavaScript runtime">…</span>
+    <span class="chip" id="chip-disk" title="free space where downloads are written">disk …</span>
     <span class="chip" id="chip-queue" title="queue state">idle</span>
   </header>
 
@@ -65,6 +66,7 @@
     <div class="controls" style="margin-bottom:10px">
       <button class="btn small" id="btn-retry-failed">Retry failed</button>
       <button class="btn small" id="btn-clear-finished">Clear finished</button>
+      <button class="btn small" id="btn-jobs-more" style="display:none">Load older</button>
       <span class="small" id="queue-summary"></span>
     </div>
     <div id="queue-list"><div class="empty">Queue is empty — paste a link above.</div></div>
@@ -72,8 +74,21 @@
 
   <section class="panel" id="panel-library">
     <div class="controls" style="margin-bottom:12px">
-      <input type="text" id="library-search" placeholder="Search title or channel…" style="flex:1;max-width:360px" />
+      <input type="text" id="library-search" placeholder="Search title, channel or video id…" style="flex:1;max-width:360px" />
+      <select id="library-kind" title="Filter by type">
+        <option value="">All types</option>
+        <option value="video">Video</option>
+        <option value="audio">Audio</option>
+      </select>
+      <select id="library-sort" title="Sort order">
+        <option value="newest">Newest first</option>
+        <option value="oldest">Oldest first</option>
+        <option value="largest">Largest first</option>
+        <option value="title">Title A–Z</option>
+        <option value="channel">Channel A–Z</option>
+      </select>
       <span class="small" id="library-summary"></span>
+      <button class="btn small" id="btn-library-more" style="display:none">Load more</button>
     </div>
     <div id="library-grid" class="grid"></div>
   </section>

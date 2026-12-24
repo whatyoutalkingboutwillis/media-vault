@@ -354,6 +354,32 @@ def list_jobs(limit: int = 300) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def query_jobs(status: str = "finished", limit: int = 60, offset: int = 0) -> tuple[list[dict], int]:
+    """Paged job reads. The UI poll takes `active` (small); the queue tab pages `finished`."""
+    groups = {
+        "active": ("queued", "running", "processing", "retry_wait", "needs_auth"),
+        "finished": ("done", "failed", "cancelled", "skipped"),
+    }
+    params: list[object] = []
+    if status in groups:
+        where = f"WHERE status IN ({','.join('?' * len(groups[status]))})"
+        params = list(groups[status])
+    elif status and status != "all":
+        where, params = "WHERE status = ?", [status]
+    else:
+        where = ""
+    limit = max(1, min(int(limit or 60), 500))
+    offset = max(0, int(offset or 0))
+    columns = "id, " + ", ".join(JOB_FIELDS)
+    conn = connect()
+    total = conn.execute(f"SELECT COUNT(*) AS n FROM jobs {where}", params).fetchone()["n"]
+    rows = conn.execute(
+        f"SELECT {columns} FROM jobs {where} ORDER BY id DESC LIMIT ? OFFSET ?",
+        (*params, limit, offset),
+    ).fetchall()
+    return [dict(row) for row in rows], total
+
+
 def create_job(**fields) -> int:
     conn = connect()
     payload = {
@@ -464,6 +490,60 @@ def get_item(item_key: str) -> dict | None:
     return row_to_dict(row)
 
 
+_ITEM_SORTS = {
+    "newest": "added_at DESC",
+    "oldest": "added_at ASC",
+    "largest": "COALESCE(filesize, 0) DESC",
+    "title": "title COLLATE NOCASE ASC",
+    "channel": "uploader COLLATE NOCASE ASC, added_at DESC",
+}
+
+
+def query_items(
+    q: str = "",
+    kind: str = "",
+    sort: str = "newest",
+    limit: int = 60,
+    offset: int = 0,
+) -> tuple[list[dict], int]:
+    """Paged, filtered library read. The UI must never pull the whole library per poll."""
+    where: list[str] = []
+    params: list[object] = []
+    text = (q or "").strip()
+    if text:
+        like = "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        where.append(
+            "(title LIKE ? ESCAPE '\\' OR uploader LIKE ? ESCAPE '\\' OR video_id LIKE ? ESCAPE '\\')"
+        )
+        params += [like, like, like]
+    if kind in ("video", "audio"):
+        where.append("kind = ?")
+        params.append(kind)
+    clause = ("WHERE " + " AND ".join(where)) if where else ""
+    order = _ITEM_SORTS.get(str(sort or ""), _ITEM_SORTS["newest"])
+    limit = max(1, min(int(limit or 60), 500))
+    offset = max(0, int(offset or 0))
+
+    conn = connect()
+    total = conn.execute(f"SELECT COUNT(*) AS n FROM items {clause}", params).fetchone()["n"]
+    rows = conn.execute(
+        "SELECT item_key,video_id,title,uploader,duration,kind,ext,path,filesize,format_id,"
+        f"thumbnail,added_at FROM items {clause} ORDER BY {order} LIMIT ? OFFSET ?",
+        (*params, limit, offset),
+    ).fetchall()
+    return [dict(row) for row in rows], total
+
+
+def prune_events(days: float = 30.0) -> int:
+    """Job logs are the biggest unbounded table; keep a window and drop the rest."""
+    conn = connect()
+    cutoff = time.time() - max(0.0, float(days)) * 86400
+    with conn:
+        cur = conn.execute("DELETE FROM events WHERE ts < ?", (cutoff,))
+        removed = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+    return removed
+
+
 def update_item_path(item_key: str, path: str, filesize: int | None) -> None:
     conn = connect()
     with conn:
@@ -532,6 +612,7 @@ def stats() -> dict:
     ).fetchone()
     return {
         "counts": counts,
+        "jobs_total": sum(counts.values()),
         "library_count": total["n"],
         "library_bytes": total["b"],
     }

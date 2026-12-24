@@ -78,7 +78,14 @@ let settingsDirty = false;
 let lastJobRender = '';
 let lastLibRender = '';
 let lastSubRender = '';
-let libraryQuery = '';
+let lastLibCount = -1;
+let lastJobCounts = '';
+
+// The library is fetched on its own paged endpoint: /api/state is polled every second and
+// must not carry hundreds of rows.
+const LIB = { items: [], total: 0, limit: 60, query: '', kind: '', sort: 'newest' };
+// Same idea for finished jobs — the poll only carries the active queue.
+const JOBS = { items: [], total: 0, limit: 60 };
 
 const BOOL_KEYS = ['remote_components', 'impersonate_fallback', 'embed_thumbnail', 'embed_metadata', 'sponsorblock', 'playlist', 'restrict_filenames', 'archive', 'verbose_logging', 'notify_on_done', 'subscriptions_enabled'];
 const NUM_KEYS = ['max_parallel_jobs', 'fragments', 'sleep_requests', 'max_attempts', 'playlist_limit'];
@@ -98,6 +105,19 @@ function renderHeader() {
   $('#chip-stack').innerHTML =
     `ffmpeg <b>${esc(h.ffmpeg || 'missing')}</b> · js <b>${esc(h.js_runtime || 'none')}</b>`;
   $('#chip-stack').className = 'chip ' + (h.ffmpeg ? '' : 'bad');
+
+  const free = h.disk_free;
+  const diskChip = $('#chip-disk');
+  if (free === null || free === undefined) {
+    diskChip.textContent = 'disk ?';
+    diskChip.className = 'chip';
+  } else {
+    diskChip.innerHTML = `disk <b>${fmtBytes(free)}</b> free`;
+    diskChip.className = 'chip ' + (h.disk_low ? 'bad' : '');
+    diskChip.title = h.disk_low
+      ? 'Low on space — downloads will start failing. Free some space or point the download folder elsewhere.'
+      : 'Free space where downloads are written';
+  }
 
   const counts = STATE.stats.counts || {};
   const running = (counts.running || 0) + (counts.processing || 0);
@@ -188,63 +208,110 @@ function jobRow(job) {
 
 function renderQueue() {
   const list = $('#queue-list');
-  const signature = JSON.stringify(STATE.jobs.map((j) => [
-    j.id, j.status, Math.round(j.progress || 0), j.attempts, j.error_class, j.error_message, j.error_hint,
-    j.title, j.speed ? Math.round(j.speed) : 0, j.eta, j.downloaded_bytes, j.output_path, j.client_used,
-  ]));
+  const active = STATE.jobs || [];
+  const finished = JOBS.items || [];
+
+  const signature = JSON.stringify([
+    active.map((j) => [
+      j.id, j.status, Math.round(j.progress || 0), j.attempts, j.error_class, j.error_message, j.error_hint,
+      j.title, j.speed ? Math.round(j.speed) : 0, j.eta, j.downloaded_bytes, j.output_path, j.client_used,
+    ]),
+    finished.map((j) => [j.id, j.status]),
+    JOBS.total,
+  ]);
   if (signature === lastJobRender) return;
   lastJobRender = signature;
 
   const counts = STATE.stats.counts || {};
   const failed = (counts.failed || 0) + (counts.needs_auth || 0);
-  const finished = (counts.done || 0) + (counts.cancelled || 0);
-  $('#queue-summary').textContent = `${STATE.jobs.length} shown · ${failed} need attention · ${finished} finished`;
+  const finishedTotal = (counts.done || 0) + (counts.cancelled || 0) + (counts.skipped || 0);
+  $('#queue-summary').textContent =
+    `${active.length} active · ${failed} need attention · ${finished.length} of ${finishedTotal} finished shown`;
   $('#btn-retry-failed').disabled = failed === 0;
-  $('#btn-clear-finished').disabled = finished === 0;
+  $('#btn-clear-finished').disabled = finishedTotal === 0;
+  const more = $('#btn-jobs-more');
+  if (more) more.style.display = finished.length < JOBS.total ? '' : 'none';
 
-  if (!STATE.jobs.length) {
+  const rows = [...active, ...finished];
+  if (!rows.length) {
     list.innerHTML = '<div class="empty">Queue is empty — paste a link above.</div>';
     return;
   }
-  list.innerHTML = STATE.jobs.map(jobRow).join('');
+  list.innerHTML = rows.map(jobRow).join('');
+}
+
+async function loadJobs({ append = false } = {}) {
+  try {
+    const offset = append ? (JOBS.items || []).length : 0;
+    const res = await api(`/api/jobs?status=finished&limit=${JOBS.limit}&offset=${offset}`);
+    JOBS.items = append ? [...(JOBS.items || []), ...res.jobs] : res.jobs;
+    JOBS.total = res.total;
+    renderQueue();
+  } catch (err) {
+    toast(`Queue: ${err.message}`, 'error');
+  }
+}
+
+function itemCard(it) {
+  const thumb = it.thumbnail || (it.video_id ? `https://i.ytimg.com/vi/${encodeURIComponent(it.video_id)}/mqdefault.jpg` : '');
+  const mp3 = it.kind === 'video' && it.video_id
+    ? `<button class="btn small" data-action="mp3-item" data-vid="${esc(it.video_id)}" title="Queue just the audio (MP3)">MP3</button>`
+    : '';
+  return `<div class="card">
+    ${thumb ? `<img src="${esc(thumb)}" alt="" loading="lazy" data-hide-on-error />` : ''}
+    <div class="body">
+      <div class="name">${esc(it.title || it.video_id)}</div>
+      <div class="sub">${esc(it.uploader || '')}${it.duration ? ` · ${fmtDuration(it.duration)}` : ''}</div>
+      <div class="sub">${esc((it.ext || '').toUpperCase())} · ${fmtBytes(it.filesize)} · ${ago(it.added_at)}</div>
+    </div>
+    <div class="row">
+      <button class="btn small" data-action="play-item" data-id="${esc(it.item_key)}">Play</button>
+      <button class="btn small" data-action="preview-item" data-key="${esc(it.item_key)}" data-kind="${esc(it.kind)}" data-title="${esc(it.title || '')}" data-ext="${esc(it.ext || '')}">Preview</button>
+      ${mp3}
+      <button class="btn small" data-action="open-item" data-id="${esc(it.item_key)}">Folder</button>
+      <button class="btn small danger" data-action="forget-item" data-id="${esc(it.item_key)}" data-path="${esc(it.path)}" title="Remove from library (file stays on disk)">×</button>
+    </div>
+  </div>`;
 }
 
 function renderLibrary() {
   const grid = $('#library-grid');
-  const query = libraryQuery.trim().toLowerCase();
-  const all = STATE.items || [];
-  const items = query
-    ? all.filter((it) => `${it.title || ''} ${it.uploader || ''}`.toLowerCase().includes(query))
-    : all;
-  $('#library-summary').textContent = query
-    ? `${items.length} of ${all.length} match`
-    : `${all.length} item${all.length === 1 ? '' : 's'} · ${fmtBytes(STATE.stats.library_bytes)}`;
+  const items = LIB.items || [];
+  const bytes = (STATE && STATE.stats && STATE.stats.library_bytes) || 0;
+  const filtered = Boolean(LIB.query || LIB.kind);
+  $('#library-summary').textContent = LIB.total
+    ? `${items.length} of ${LIB.total} shown · ${fmtBytes(bytes)}`
+    : filtered ? 'Nothing matches those filters.' : 'Library is empty.';
 
-  const signature = JSON.stringify(items.map((i) => [i.item_key, i.filesize, i.path, i.title]));
+  const more = $('#btn-library-more');
+  if (more) more.style.display = items.length < LIB.total ? '' : 'none';
+
+  const signature = JSON.stringify([LIB.query, LIB.kind, LIB.sort,
+    items.map((i) => [i.item_key, i.filesize, i.path, i.title])]);
   if (signature === lastLibRender) return;
   lastLibRender = signature;
 
   if (!items.length) {
-    grid.innerHTML = `<div class="empty" style="grid-column:1/-1">${query ? 'Nothing matches that search.' : 'Nothing downloaded yet.'}</div>`;
+    grid.innerHTML = `<div class="empty" style="grid-column:1/-1">${filtered ? 'Nothing matches those filters.' : 'Nothing downloaded yet.'}</div>`;
     return;
   }
-  grid.innerHTML = items.map((it) => {
-    const thumb = it.thumbnail || (it.video_id ? `https://i.ytimg.com/vi/${encodeURIComponent(it.video_id)}/mqdefault.jpg` : '');
-    return `<div class="card">
-      ${thumb ? `<img src="${esc(thumb)}" alt="" loading="lazy" data-hide-on-error />` : ''}
-      <div class="body">
-        <div class="name">${esc(it.title || it.video_id)}</div>
-        <div class="sub">${esc(it.uploader || '')}${it.duration ? ` · ${fmtDuration(it.duration)}` : ''}</div>
-        <div class="sub">${esc((it.ext || '').toUpperCase())} · ${fmtBytes(it.filesize)} · ${ago(it.added_at)}</div>
-      </div>
-      <div class="row">
-        <button class="btn small" data-action="play-item" data-id="${esc(it.item_key)}">Play</button>
-        <button class="btn small" data-action="preview-item" data-key="${esc(it.item_key)}" data-kind="${esc(it.kind)}" data-title="${esc(it.title || '')}" data-ext="${esc(it.ext || '')}">Preview</button>
-        <button class="btn small" data-action="open-item" data-id="${esc(it.item_key)}">Folder</button>
-        <button class="btn small danger" data-action="forget-item" data-id="${esc(it.item_key)}" data-path="${esc(it.path)}" title="Remove from library (file stays on disk)">×</button>
-      </div>
-    </div>`;
-  }).join('');
+  grid.innerHTML = items.map(itemCard).join('');
+}
+
+async function loadLibrary({ append = false } = {}) {
+  try {
+    const offset = append ? (LIB.items || []).length : 0;
+    const params = new URLSearchParams({
+      q: LIB.query, kind: LIB.kind, sort: LIB.sort,
+      limit: String(LIB.limit), offset: String(offset),
+    });
+    const res = await api(`/api/library?${params}`);
+    LIB.items = append ? [...(LIB.items || []), ...res.items] : res.items;
+    LIB.total = res.total;
+    renderLibrary();
+  } catch (err) {
+    toast(`Library: ${err.message}`, 'error');
+  }
 }
 
 function fillSettings() {
@@ -473,6 +540,16 @@ async function refresh() {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     STATE = await res.json();
     render();
+    const count = (STATE.stats && STATE.stats.library_count) || 0;
+    if (count !== lastLibCount) {   // a download finished, was adopted, or was forgotten
+      lastLibCount = count;
+      loadLibrary();
+    }
+    const jobCounts = JSON.stringify((STATE.stats && STATE.stats.counts) || {});
+    if (jobCounts !== lastJobCounts) {   // a job started, finished or failed
+      lastJobCounts = jobCounts;
+      loadJobs();
+    }
   } catch (err) {
     $('#chip-queue').textContent = 'server unreachable';
     $('#chip-queue').className = 'chip bad';
@@ -727,6 +804,8 @@ function switchTab(name, updateHash = true) {
   $$('.panel').forEach((p) => p.classList.toggle('active', p.id === `panel-${name}`));
   if (name === 'diagnostics') renderDiagnostics();
   if (name === 'subscriptions') loadTimerStatus();
+  if (name === 'library') loadLibrary();
+  if (name === 'queue') loadJobs();
 }
 
 async function loadTimerStatus() {
@@ -752,10 +831,16 @@ document.addEventListener('DOMContentLoaded', () => {
   $('#btn-inspect').addEventListener('click', inspect);
   $('#btn-retry-failed').addEventListener('click', () => bulkQueue('retry'));
   $('#btn-clear-finished').addEventListener('click', () => bulkQueue('clear'));
+  $('#btn-jobs-more').addEventListener('click', () => loadJobs({ append: true }));
+  let searchTimer = null;
   $('#library-search').addEventListener('input', (e) => {
-    libraryQuery = e.target.value;
-    renderLibrary();
+    LIB.query = e.target.value.trim();
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => loadLibrary(), 250);   // search runs server-side
   });
+  $('#library-kind').addEventListener('change', (e) => { LIB.kind = e.target.value; loadLibrary(); });
+  $('#library-sort').addEventListener('change', (e) => { LIB.sort = e.target.value; loadLibrary(); });
+  $('#btn-library-more').addEventListener('click', () => loadLibrary({ append: true }));
   $('#s-subscriptions_enabled').addEventListener('change', async (e) => {
     try {
       await api('/api/settings', 'POST', { subscriptions_enabled: e.target.checked });
@@ -816,6 +901,18 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!confirm('Remove this entry from the library? The file stays on disk.')) return;
       try { await api(`/api/items/${encodeURIComponent(id)}`, 'DELETE'); await refresh(); toast('Removed', 'ok'); }
       catch (err) { toast(err.message, 'error'); }
+    }
+    if (action === 'mp3-item') {
+      const vid = btn.dataset.vid;
+      try {
+        const res = await api('/api/jobs', 'POST', {
+          url: `https://www.youtube.com/watch?v=${vid}`, kind: 'audio', quality: 'best', audio_format: 'mp3',
+        });
+        if (res.created && res.created.length) toast('MP3 queued ✓', 'ok');
+        else if (res.skipped && res.skipped.length) toast(`Not queued — ${res.skipped[0].reason}`, 'warn');
+        else toast('Nothing queued', 'warn');
+        await refresh();
+      } catch (err) { toast(err.message, 'error'); }
     }
   });
 

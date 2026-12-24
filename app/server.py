@@ -114,7 +114,9 @@ def _startup_prune() -> None:
     """Abandoned partial downloads are pure waste after a week."""
     try:
         settings = db.load_settings()
-        result = maintenance.prune_incomplete(str(settings.get("download_dir") or ""), maintenance.DEFAULT_RETENTION_DAYS)
+        result = maintenance.prune_incomplete(
+            str(settings.get("download_dir") or ""), maintenance.DEFAULT_RETENTION_DAYS
+        )
         if result["removed"]:
             db.add_event(
                 None,
@@ -122,6 +124,9 @@ def _startup_prune() -> None:
                 f"pruned {result['removed']} stale partial file(s), freed "
                 f"{result['freed'] / 1048576:.0f} MiB",
             )
+        dropped = db.prune_events(days=30.0)
+        if dropped:
+            db.add_event(None, "info", f"pruned {dropped} log line(s) older than 30 days")
     except Exception:
         pass
 
@@ -145,16 +150,44 @@ def favicon() -> FileResponse:
 
 
 # ------------------------------------------------------------------ state
+@app.get("/api/library")
+def library(
+    q: str = "",
+    kind: str = "",
+    sort: str = "newest",
+    limit: int = 60,
+    offset: int = 0,
+) -> dict:
+    """Paged library read — the queue poll must not carry hundreds of rows."""
+    items, total = db.query_items(q=q, kind=kind, sort=sort, limit=limit, offset=offset)
+    return {
+        "items": items,
+        "total": total,
+        "limit": max(1, min(int(limit or 60), 500)),
+        "offset": max(0, int(offset or 0)),
+        "query": q,
+        "kind": kind,
+        "sort": sort,
+    }
+
+
+@app.get("/api/jobs")
+def get_jobs(status: str = "finished", limit: int = 60, offset: int = 0) -> dict:
+    jobs, total = db.query_jobs(status=status, limit=limit, offset=offset)
+    return {"jobs": jobs, "total": total, "status": status, "limit": limit, "offset": offset}
+
+
 @app.get("/api/state")
 def state() -> JSONResponse:
     settings = db.load_settings()
-    jobs = db.list_jobs()
+    # Only the active queue rides along with the 1-second poll; finished jobs are paged
+    # separately, or a long-lived install ships ~200 KB of history every second.
+    active_jobs, _ = db.query_jobs("active", limit=200)
     payload = {
         "version": __version__,
         "health": _health_payload(),
         "settings": settings,
-        "jobs": jobs,
-        "items": db.list_items(),
+        "jobs": active_jobs,
         "subscriptions": subscriptions.list_subs(),
         "stats": db.stats(),
         "runner": {"running": RUNNER.running_count()},
@@ -198,12 +231,25 @@ def health() -> dict:
     return _health_payload()
 
 
+LOW_DISK_BYTES = 10 * 2 ** 30  # shout before it is a problem, not after
+
+
 def _health_payload() -> dict:
     payload = engine.health()
     try:
-        payload["disk_free"] = shutil.disk_usage(str(Path.home())).free
+        # Free space where downloads actually land — not necessarily the home filesystem.
+        settings = db.load_settings()
+        target = Path(os.path.expanduser(str(settings.get("download_dir") or Path.home())))
+        while not target.exists() and target != target.parent:
+            target = target.parent
+        usage = shutil.disk_usage(str(target))
+        payload["disk_free"] = usage.free
+        payload["disk_total"] = usage.total
+        # warn either in absolute terms or when the filesystem is nearly full (big media files)
+        payload["disk_low"] = usage.free < LOW_DISK_BYTES or usage.free < usage.total * 0.05
     except OSError:
         payload["disk_free"] = None
+        payload["disk_low"] = False
     return payload
 
 
@@ -323,6 +369,23 @@ def _already_queued(url: str) -> bool:
     return row is not None
 
 
+_VIDEO_ID_RE = re.compile(r"(?:v=|/shorts/|youtu\.be/|/embed/|/live/)([A-Za-z0-9_-]{11})")
+
+
+def _video_id_from_url(url: str) -> str | None:
+    match = _VIDEO_ID_RE.search(url or "")
+    return match.group(1) if match else None
+
+
+def _already_downloaded(video_id: str | None, kind: str) -> bool:
+    """True only when the library row exists *and* its file is still on disk."""
+    if not video_id:
+        return False
+    item = db.get_item(f"{video_id}:{kind}")
+    path = item.get("path") if item else None
+    return bool(path) and os.path.exists(str(path))
+
+
 @app.post("/api/jobs")
 def add_jobs(payload: dict = Body(...)) -> dict:
     settings = db.load_settings()
@@ -364,6 +427,10 @@ def add_jobs(payload: dict = Body(...)) -> dict:
                 continue
             if _already_queued(target_url):
                 skipped.append({"url": target_url, "reason": "already in the queue"})
+                continue
+            vid = entry.get("video_id") or _video_id_from_url(target_url)
+            if _already_downloaded(vid, kind):
+                skipped.append({"url": target_url, "reason": "already in the library"})
                 continue
             job_id = db.create_job(
                 url=target_url,
@@ -699,6 +766,7 @@ def get_subscriptions() -> dict:
 @app.post("/api/subscriptions")
 def create_subscription(payload: dict = Body(...)) -> dict:
     urls = _clean_urls(payload.get("url"))
+    already = subscriptions.find_sub_for_url(urls[0])
     try:
         sub_id = subscriptions.create_sub(
             url=urls[0],
@@ -717,7 +785,7 @@ def create_subscription(payload: dict = Body(...)) -> dict:
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
-    return {"ok": True, "id": sub_id, "subscriptions": subscriptions.list_subs()}
+    return {"ok": True, "id": sub_id, "existing": bool(already), "subscriptions": subscriptions.list_subs()}
 
 
 @app.post("/api/subscriptions/{sub_id}")

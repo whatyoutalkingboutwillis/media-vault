@@ -3,7 +3,7 @@
 A local YouTube (and 1800+ other sites) **video + audio downloader with a GUI**, built on
 yt-dlp's Python API. Queue-based, crash-safe, and deliberately dressed for a hostile network.
 
-**v1.1** · FastAPI + vanilla JS · SQLite (WAL) · 74 offline tests
+**v1.2** · FastAPI + vanilla JS · SQLite (WAL) · 116 offline tests · MIT
 
 ![Queue](docs/shot-queue.png)
 
@@ -41,6 +41,9 @@ Other entry points:
 ./.venv/bin/python -m app.cli logs 12
 ./.venv/bin/python -m app.cli engine --check | --update
 ./.venv/bin/python -m app.cli serve --host 0.0.0.0      # phone access on your LAN (opt-in)
+./.venv/bin/python -m app.cli prune --days 7 --logs 30  # abandoned partials + old log lines
+./.venv/bin/python -m app.cli adopt                     # register files on disk missing from the library
+./.venv/bin/python -m app.cli extension                 # browser-extension config (token + URL)
 ```
 
 The server binds **127.0.0.1** by default, so nothing is exposed to the network unless you ask.
@@ -52,9 +55,18 @@ The server binds **127.0.0.1** by default, so nothing is exposed to the network 
 - **Audio**: `mp3` (or m4a/opus/wav), extracted with ffmpeg, cover art + tags embedded.
 - **Queue**: SQLite (WAL) before a single byte is downloaded; survives crashes and restarts.
 - **Library**: every finished file is recorded (`video_id:kind`) with size, format, thumb, path.
+- **Library browsing**: server-side search by title, channel or video id; filter by video/audio;
+  sort by newest, oldest, largest, title or channel; paged with *Load more* so a 5,000-item
+  library stays fast. One click per item to queue **just the MP3**.
+- **Browser button**: a Chrome extension puts Download (all formats) and Subscribe on the YouTube
+  watch page, a `⤓` badge on every thumbnail in search and channel grids, a Subscribe/Fetch pill
+  on channel pages, and a right-click menu on any video link.
+- **Housekeeping**: `adopt` re-registers files on disk that the database lost track of, `prune`
+  deletes abandoned partials and old log lines, and both run automatically at startup.
 - **Inspect**: metadata + available heights for a URL without downloading it.
 - **Playlists/channels**: expanded into one job per entry, hard-capped by *Max entries per playlist*.
-- **Subscriptions**: a channel/playlist as a *source* with filters, a schedule and its own archive.
+- **Subscriptions**: a channel/playlist as a *source* with filters, a schedule and dedupe resolved
+  from the database (not yt-dlp's archive, which claims videos it never downloaded).
 - **Library search**, play/reveal buttons, per-job logs.
 - **Play** opens the file in your desktop player; **Preview** streams it in the browser
   (Range requests, so seeking works) — the same thing works from your phone over LAN.
