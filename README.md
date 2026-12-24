@@ -3,9 +3,16 @@
 A local YouTube (and 1800+ other sites) **video + audio downloader with a GUI**, built on
 yt-dlp's Python API. Queue-based, crash-safe, and deliberately dressed for a hostile network.
 
-**v1.2** · FastAPI + vanilla JS · SQLite (WAL) · 116 offline tests · MIT
+![Python](https://img.shields.io/badge/python-3.11%2B-blue)
+![FastAPI](https://img.shields.io/badge/FastAPI-%E2%9C%93-009688)
+![Tests](https://img.shields.io/badge/tests-118%20offline-brightgreen)
+![License](https://img.shields.io/badge/license-MIT-green)
 
-![Queue](docs/shot-queue.png)
+**v1.2** · FastAPI + vanilla JS · SQLite (WAL) · 118 offline tests · MIT
+
+| | | | | |
+|---|---|---|---|---|
+| ![Queue](docs/gallery/queue.jpg) | ![Library](docs/gallery/library.jpg) | ![Subscriptions](docs/gallery/subscriptions.jpg) | ![Settings](docs/gallery/settings.jpg) | ![Diagnostics](docs/gallery/diagnostics.jpg) |
 
 ## Run it
 
@@ -238,7 +245,7 @@ app/
   server.py    FastAPI JSON API + static GUI
   cli.py       scriptable interface (download, add, list, logs, subs, install-desktop)
   web/         the GUI (vanilla JS, no build step)
-tests/         74 offline tests, yt-dlp boundary mocked
+tests/         118 offline tests, yt-dlp boundary mocked
 ```
 
 - **Persist before running**: a job row exists with `status=queued` before a worker sees it.
@@ -251,20 +258,11 @@ tests/         74 offline tests, yt-dlp boundary mocked
 ## Tests
 
 ```bash
-./.venv/bin/python -m unittest discover -s tests -v     # 74 tests, no network
+./.venv/bin/python -m unittest discover -s tests -v     # 118 tests, no network
 ```
 
 Unit tests never touch the network — the yt-dlp boundary is mocked (including the playlist cap,
 the library-key migration, orphan recovery, input validation and the security helpers).
-
-## Before you publish it
-
-- [ ] **Pick a licence** — `pyproject.toml` currently says `Proprietary`; MIT/Apache-2.0 fit this
-      kind of tool, but it is your call. Add a `LICENSE` file.
-- [ ] `git init` + first commit (this checkout is not a repo yet), then push wherever you like.
-- [ ] Re-read this README's *Security model* and decide whether LAN access is in scope.
-- [ ] Sign your name to support expectations: cookie/bot-wall reports are the bulk of them.
-- [ ] `pipx install .` works (console script `media-vault`) — test that flow on a clean machine.
 
 ## Where things live
 
@@ -272,7 +270,7 @@ the library-key migration, orphan recovery, input validation and the security he
 |---|---|
 | Downloads | `~/Videos/YouTube/<channel>/<title> [videoid].<ext>` (configurable) |
 | Database | `~/.local/share/youtube-downloader/app.db` (WAL) |
-| Engine | `/home/hakr/youtube-downloader/.venv` (yt-dlp 2026.10.26 + curl-cffi) |
+| Engine | the app's own `.venv` (yt-dlp + curl-cffi — managed by `run.sh` / `engine --update`) |
 | Cookies | wherever you exported them — the app only reads the path you give it |
 
 ## Scope
@@ -281,3 +279,7 @@ For personal archival, offline viewing, and content you have the right to downlo
 uploads, Creative Commons/open-licence material, or anything you're licensed to keep. Respect
 each site's terms of service and your local copyright law. No DRM circumvention, no paywall
 bypass, no bulk-redistribution tooling. Cookies are live credentials: never commit them.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
